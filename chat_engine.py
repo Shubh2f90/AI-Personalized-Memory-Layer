@@ -58,12 +58,11 @@ def get_response(user_message: str) -> str:
     Uses reasoning_effort="low" and a larger max_tokens because gpt-oss-20b is
     a reasoning model: with a small budget it can spend every token thinking
     and return an empty string. Error and empty replies are shown to the user
-    but never saved, so they can't pollute future context.
+    but nothing is saved for them (neither the reply nor the user message),
+    so they can't pollute future context.
     """
-    db.save_message("user", user_message)
-
     system_prompt = build_system_prompt()
-    history = db.get_recent_messages(limit=10)
+    history = db.get_recent_messages(limit=9) + [{"role": "user", "content": user_message}]
 
     try:
         response = get_client().chat.completions.create(
@@ -79,6 +78,9 @@ def get_response(user_message: str) -> str:
     if not reply:
         return "[The model returned an empty reply. Please try again.]"
 
+    # Save the pair only after a good reply, so a failed call never leaves a
+    # dangling user message that would confuse future context.
+    db.save_message("user", user_message)
     db.save_message("assistant", reply)
     return reply
 

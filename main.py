@@ -13,6 +13,26 @@ import chat_engine as engine
 TURN_COUNT_BEFORE_EXTRACTION = 3  # extract facts every N user turns
 
 
+def handle_command(command: str) -> None:
+    """Handle memory commands: /facts, /forget <id>, /clear."""
+    parts = command.split()
+    name = parts[0].lower()
+
+    if name == "/facts":
+        facts = db.get_facts_with_ids()
+        if not facts:
+            print("\n(No facts stored yet)")
+        for fact_id, fact in facts:
+            print(f"  [{fact_id}] {fact}")
+    elif name == "/forget" and len(parts) == 2 and parts[1].isdigit():
+        removed = db.delete_fact(int(parts[1]))
+        print("Forgot it." if removed else "No fact with that id.")
+    elif name == "/clear":
+        print(f"Cleared {db.clear_facts()} facts.")
+    else:
+        print("Commands: /facts   /forget <id>   /clear")
+
+
 def main():
     """Run the chat loop: talk, extract facts every few turns, save on exit."""
     if not os.environ.get("GROQ_API_KEY"):
@@ -24,6 +44,7 @@ def main():
 
     print("=" * 50)
     print("AI Memory Layer — type 'exit' to quit")
+    print("Commands: /facts  /forget <id>  /clear")
     print("=" * 50)
 
     existing_facts = db.get_all_facts()
@@ -45,6 +66,10 @@ def main():
             break
 
         if not user_input:
+            continue
+
+        if user_input.startswith("/"):
+            handle_command(user_input)
             continue
 
         reply = engine.get_response(user_input)

@@ -1,5 +1,7 @@
 # AI Memory & Personalization Layer
 
+![CI](https://github.com/Shubh2f90/AI-Personalized-Memory-Layer/actions/workflows/ci.yml/badge.svg)
+
 A lightweight memory system that sits on top of an LLM and solves
 a core problem with chatbots: **they forget everything between sessions.**
 
@@ -64,15 +66,56 @@ User message
 ## Setup
 
 ```bash
-  pip install -r requirements.txt
-  $env:GROQ_API_KEY="your-key-here"
-  python main.py
+pip install -r requirements.txt
 ```
+
+Set your Groq API key (copy `.env.example` for reference):
+
+```bash
+# macOS / Linux
+export GROQ_API_KEY="your-key-here"
+# Windows PowerShell
+$env:GROQ_API_KEY="your-key-here"
+```
+
+Run the chatbot, talk to it, exit, run it again. It should remember you:
+
+```bash
+python main.py
+```
+
+## Commands
+
+You control what the assistant remembers:
+
+| Command | What it does |
+| --- | --- |
+| `/facts` | List stored facts with their ids |
+| `/forget <id>` | Delete one fact |
+| `/clear` | Delete all facts |
+| `exit` | Save new facts and quit |
+
+## Testing
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest -v
+```
+
+Tests use a temporary SQLite file and a fake LLM client, so they need no API key and no network. They cover storage, prompt building, failed or empty model replies, fact extraction with duplicate filtering, and the CLI commands.
+
+## Design decisions
+
+- **Why extract facts instead of replaying full history?** Facts are short and durable, so they cost few tokens and survive long gaps between sessions.
+- **Why save messages only after a good reply?** A failed model call would otherwise leave a lone user message in history and confuse later context.
+- **Why can the user delete facts?** The LLM can extract wrong or outdated facts, so memory has to be inspectable and correctable.
 
 ## Status
 
 🚧 **In Progress** — this is the foundational version (Phase 1 of a
 30-day build). Current version proves the core memory loop works.
+
+**Done:** tests, CI, memory management commands (`/facts`, `/forget`, `/clear`).
 
 **Planned next:**
 - Migrate to PostgreSQL + pgvector for semantic similarity search
@@ -92,4 +135,4 @@ This addresses three real, common failure points in conversational AI:
 
 ## Author
 
-Shubham Sharma
+Shubham Sharma ([@Shubh2f90](https://github.com/Shubh2f90))
