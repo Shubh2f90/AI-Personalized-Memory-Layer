@@ -7,11 +7,13 @@ and table setup live in one place. Makes it easier to swap SQLite for
 something else later without changing how the rest of the app calls it.
 """
 
+import os
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 
-DB_PATH = Path(__file__).parent / "memory.db"
+# Override with MEMORY_DB_PATH (used by tests so they never touch your real memory).
+DB_PATH = Path(os.environ.get("MEMORY_DB_PATH") or Path(__file__).parent / "memory.db")
 
 
 class MemoryStore:
@@ -93,6 +95,30 @@ class MemoryStore:
         conn.close()
         return [r["fact"] for r in rows]
 
+    def get_facts_with_ids(self):
+        """Fetch facts with their ids so the CLI can show and delete them."""
+        conn = self.get_connection()
+        rows = conn.execute("SELECT id, fact FROM facts ORDER BY id ASC").fetchall()
+        conn.close()
+        return [(r["id"], r["fact"]) for r in rows]
+
+    def delete_fact(self, fact_id: int) -> bool:
+        """Delete one fact. Returns True if a row was removed."""
+        conn = self.get_connection()
+        cursor = conn.execute("DELETE FROM facts WHERE id = ?", (fact_id,))
+        conn.commit()
+        conn.close()
+        return cursor.rowcount == 1
+
+    def clear_facts(self) -> int:
+        """Delete every stored fact. Returns how many were removed."""
+        conn = self.get_connection()
+        cursor = conn.execute("DELETE FROM facts")
+        conn.commit()
+        conn.close()
+        return cursor.rowcount
+
+
 # --- Module-level shortcuts -------------------------------------------------
 # chat_engine.py and main.py call plain functions (db.save_message(...)).
 # These thin wrappers forward each call to one shared MemoryStore, so the
@@ -123,3 +149,18 @@ def save_fact(fact: str):
 def get_all_facts():
     """Forward to MemoryStore.get_all_facts."""
     return _store.get_all_facts()
+
+
+def get_facts_with_ids():
+    """Forward to MemoryStore.get_facts_with_ids."""
+    return _store.get_facts_with_ids()
+
+
+def delete_fact(fact_id: int) -> bool:
+    """Forward to MemoryStore.delete_fact."""
+    return _store.delete_fact(fact_id)
+
+
+def clear_facts() -> int:
+    """Forward to MemoryStore.clear_facts."""
+    return _store.clear_facts()
