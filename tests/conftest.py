@@ -1,5 +1,6 @@
-"""Shared pytest fixtures for testing chat_engine, CLI, backfill, and memory_db."""
+"""Shared pytest fixtures for testing chat_engine, extractor, API, CLI, and memory_db."""
 
+from datetime import datetime, timezone
 import math
 import sys
 from pathlib import Path
@@ -54,15 +55,18 @@ def deterministic_embed(text: str) -> list[float]:
 
 
 class InMemoryStore:
-    """In-memory stand-in for MemoryStore so engine, backfill, and CLI tests need no DB."""
+    """In-memory stand-in for MemoryStore so tests run fast without PostgreSQL."""
 
     def __init__(self):
         """Initialize empty per-user storage structures."""
         self.users: set[str] = set()
         self.messages: list[dict] = []
         self.facts: list[dict] = []
+        self.watermarks: dict[str, int] = {}
+        self.pipeline_runs: list[dict] = []
         self._msg_seq = 0
         self._fact_seq = 0
+        self._run_seq = 0
 
     def init_db(self) -> None:
         """No-op schema initialization for the in-memory store."""
@@ -79,7 +83,13 @@ class InMemoryStore:
         uid = self.ensure_user(user_id)
         self._msg_seq += 1
         self.messages.append(
-            {"id": self._msg_seq, "user_id": uid, "role": role, "content": content}
+            {
+                "id": self._msg_seq,
+                "user_id": uid,
+                "role": role,
+                "content": content,
+                "created_at": datetime.now(timezone.utc),
+            }
         )
         return self._msg_seq
 
@@ -121,6 +131,7 @@ class InMemoryStore:
                 "source_message_id": source_message_id,
                 "confidence": confidence,
                 "embedding": list(embedding) if embedding is not None else None,
+                "created_at": datetime.now(timezone.utc),
             }
         )
         return True
@@ -189,6 +200,99 @@ class InMemoryStore:
         before = len(self.facts)
         self.facts = [f for f in self.facts if f["user_id"] != uid]
         return before - len(self.facts)
+
+    def get_extraction_watermark(self, user_id: str) -> int:
+        """Return last processed message id for user_id."""
+        uid = memory_db._validate_user_id(user_id)
+        return self.watermarks.get(uid, 0)
+
+    def set_extraction_watermark(self, user_id: str, last_message_id: int) -> None:
+        """Update last processed message id monotonically."""
+        uid = self.ensure_user(user_id)
+        self.watermarks[uid] = max(self.watermarks.get(uid, 0), last_message_id)
+
+    def get_messages_since(
+        self, user_id: str, after_message_id: int, limit: int = 100
+    ) -> list[dict[str, object]]:
+        """Return messages for user_id with id > after_message_id."""
+        uid = memory_db._validate_user_id(user_id)
+        rows = [
+            m
+            for m in self.messages
+            if m["user_id"] == uid and m["id"] > after_message_id
+        ]
+        return rows[:limit]
+
+    def record_pipeline_run(
+        self,
+        user_id: str | None,
+        started_at,
+        finished_at,
+        rows_read: int,
+        facts_written: int,
+        facts_rejected: int,
+        status: str,
+        error: str | None = None,
+    ) -> int:
+        """Record a synthetic pipeline_runs row."""
+        self._run_seq += 1
+        self.pipeline_runs.append(
+            {
+                "id": self._run_seq,
+                "user_id": user_id,
+                "started_at": started_at,
+                "finished_at": finished_at,
+                "rows_read": rows_read,
+                "facts_written": facts_written,
+                "facts_rejected": facts_rejected,
+                "status": status,
+                "error": error,
+            }
+        )
+        return self._run_seq
+
+    def get_pipeline_runs(
+        self, user_id: str | None = None, limit: int = 20
+    ) -> list[dict[str, object]]:
+        """Return recorded pipeline_runs newest first."""
+        rows = [
+            r
+            for r in self.pipeline_runs
+            if user_id is None or r["user_id"] == user_id
+        ]
+        return list(reversed(rows))[:limit]
+
+    def list_users(self) -> list[str]:
+        """Return sorted list of known user_ids."""
+        return sorted(self.users)
+
+    def get_messages_for_user(
+        self, user_id: str, limit: int = 50
+    ) -> list[dict[str, object]]:
+        """Return recent messages with metadata for user_id."""
+        uid = memory_db._validate_user_id(user_id)
+        return [m for m in self.messages if m["user_id"] == uid][-limit:]
+
+    def get_facts_detailed(self, user_id: str) -> list[dict[str, object]]:
+        """Return detailed fact dictionaries for user_id."""
+        uid = memory_db._validate_user_id(user_id)
+        return [
+            {
+                "id": f["id"],
+                "user_id": f["user_id"],
+                "fact": f["fact"],
+                "source_message_id": f["source_message_id"],
+                "confidence": f["confidence"],
+                "has_embedding": f["embedding"] is not None,
+                "created_at": f["created_at"],
+            }
+            for f in self.facts
+            if f["user_id"] == uid
+        ]
+
+    def ping(self) -> bool:
+        """Return True for healthy in-memory store."""
+        return True
 
 
 @pytest.fixture()

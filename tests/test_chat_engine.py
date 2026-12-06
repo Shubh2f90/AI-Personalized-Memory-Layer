@@ -1,5 +1,6 @@
 """Tests for chat_engine semantic retrieval, prompt construction, replies, and extraction."""
 
+import json
 import chat_engine
 import memory_db as db
 
@@ -37,7 +38,6 @@ def test_fact_from_50_messages_ago_is_retrieved_for_related_question(
         embedding=fake_embeddings("User prefers dark mode in editors"),
     )
 
-    # Add 55 unrelated messages so the allergy context is well beyond the 9-message history window.
     for i in range(55):
         db.save_message("alice", "user" if i % 2 == 0 else "assistant", f"Unrelated chat turn {i}")
 
@@ -50,7 +50,6 @@ def test_fact_from_50_messages_ago_is_retrieved_for_related_question(
     sent_system = client.calls[0]["messages"][0]["content"]
     assert "allergic to peanuts" in sent_system
     assert "dark mode" not in sent_system
-    # Confirm recent history window only carried the latest 9 prior messages (+1 new user message)
     assert len(client.calls[0]["messages"]) == 11
 
 
@@ -99,25 +98,39 @@ def test_new_user_message_is_sent_to_the_model(store, fake_embeddings, fake_llm)
 def test_extraction_stores_new_facts_with_embeddings_and_skips_duplicates(
     store, fake_embeddings, fake_llm
 ):
-    """extract_facts_from_conversation embeds new facts and skips normalized duplicates."""
-    db.save_message("alice", "user", "I like short answers")
+    """extract_facts_from_conversation delegates to incremental JSON extractor."""
+    msg_id = db.save_message("alice", "user", "I like short answers and am learning pandas")
     db.save_message("alice", "assistant", "Noted")
     db.save_fact("alice", "likes short answers", embedding=fake_embeddings("likes short answers"))
-    fake_llm(reply="- Likes Short Answers\n- is learning pandas\n")
+    fake_llm(
+        reply=json.dumps(
+            {
+                "facts": [
+                    {"fact": "Likes Short Answers", "confidence": 0.9, "source_message_id": msg_id},
+                    {"fact": "is learning pandas", "confidence": 0.95, "source_message_id": msg_id},
+                ]
+            }
+        )
+    )
 
-    chat_engine.extract_facts_from_conversation("alice")
+    summary = chat_engine.extract_facts_from_conversation("alice")
 
+    assert summary["status"] == "success"
+    assert summary["facts_written"] == 1
+    assert summary["facts_rejected"] == 1
     assert db.get_all_facts("alice") == ["likes short answers", "is learning pandas"]
     assert db.get_all_facts("bob") == []
     assert store.get_facts_missing_embeddings("alice") == []
 
 
-def test_extraction_none_stores_nothing(store, fake_embeddings, fake_llm):
-    """NONE response from extraction stores no facts."""
+def test_extraction_empty_facts_list_stores_nothing(store, fake_embeddings, fake_llm):
+    """Empty facts JSON array stores nothing and advances watermark."""
     db.save_message("alice", "user", "hi")
     db.save_message("alice", "assistant", "hello")
-    fake_llm(reply="NONE")
+    fake_llm(reply='{"facts": []}')
 
-    chat_engine.extract_facts_from_conversation("alice")
+    summary = chat_engine.extract_facts_from_conversation("alice")
 
+    assert summary["status"] == "success"
+    assert summary["facts_written"] == 0
     assert db.get_all_facts("alice") == []
