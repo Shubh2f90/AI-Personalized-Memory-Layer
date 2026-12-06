@@ -104,6 +104,28 @@ class MemoryStore:
             "CREATE INDEX IF NOT EXISTS idx_facts_created_at ON facts (created_at)",
             "CREATE INDEX IF NOT EXISTS idx_facts_user_created_at ON facts (user_id, created_at)",
             "CREATE INDEX IF NOT EXISTS idx_facts_embedding_hnsw ON facts USING hnsw (embedding vector_cosine_ops)",
+            """
+            CREATE TABLE IF NOT EXISTS extraction_watermarks (
+                user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                last_processed_message_id BIGINT NOT NULL DEFAULT 0,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS pipeline_runs (
+                id BIGSERIAL PRIMARY KEY,
+                user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+                started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                finished_at TIMESTAMPTZ,
+                rows_read INTEGER NOT NULL DEFAULT 0,
+                facts_written INTEGER NOT NULL DEFAULT 0,
+                facts_rejected INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                error TEXT
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_pipeline_runs_started_at ON pipeline_runs (started_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_pipeline_runs_user_id ON pipeline_runs (user_id)",
         ]
         with self.get_connection() as conn:
             with conn.cursor() as cur:
@@ -327,6 +349,196 @@ class MemoryStore:
                 cur.execute("DELETE FROM facts WHERE user_id = %s", (uid,))
                 return cur.rowcount
 
+    def get_extraction_watermark(self, user_id: str) -> int:
+        """Return the last processed message id for user_id (0 if never extracted)."""
+        uid = _validate_user_id(user_id)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT last_processed_message_id
+                    FROM extraction_watermarks
+                    WHERE user_id = %s
+                    """,
+                    (uid,),
+                )
+                row = cur.fetchone()
+        return int(row["last_processed_message_id"]) if row else 0
+
+    def set_extraction_watermark(self, user_id: str, last_message_id: int) -> None:
+        """Persist the latest processed message watermark for user_id monotonically."""
+        uid = _validate_user_id(user_id)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                self._ensure_user_row(cur, uid)
+                cur.execute(
+                    """
+                    INSERT INTO extraction_watermarks (user_id, last_processed_message_id, updated_at)
+                    VALUES (%s, %s, NOW())
+                    ON CONFLICT (user_id) DO UPDATE
+                    SET last_processed_message_id = GREATEST(
+                            extraction_watermarks.last_processed_message_id,
+                            EXCLUDED.last_processed_message_id
+                        ),
+                        updated_at = NOW()
+                    """,
+                    (uid, last_message_id),
+                )
+
+    def get_messages_since(
+        self, user_id: str, after_message_id: int, limit: int = 100
+    ) -> list[dict[str, object]]:
+        """Fetch messages for user_id with id > after_message_id, oldest first."""
+        uid = _validate_user_id(user_id)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, role, content, created_at
+                    FROM messages
+                    WHERE user_id = %s AND id > %s
+                    ORDER BY id ASC
+                    LIMIT %s
+                    """,
+                    (uid, after_message_id, limit),
+                )
+                rows = cur.fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "role": r["role"],
+                "content": r["content"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def record_pipeline_run(
+        self,
+        user_id: str | None,
+        started_at,
+        finished_at,
+        rows_read: int,
+        facts_written: int,
+        facts_rejected: int,
+        status: str,
+        error: str | None = None,
+    ) -> int:
+        """Insert a pipeline_runs audit row and return its generated id."""
+        uid = _validate_user_id(user_id) if user_id is not None else None
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                if uid is not None:
+                    self._ensure_user_row(cur, uid)
+                cur.execute(
+                    """
+                    INSERT INTO pipeline_runs (
+                        user_id, started_at, finished_at, rows_read,
+                        facts_written, facts_rejected, status, error
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING id
+                    """,
+                    (
+                        uid,
+                        started_at,
+                        finished_at,
+                        rows_read,
+                        facts_written,
+                        facts_rejected,
+                        status,
+                        error,
+                    ),
+                )
+                row = cur.fetchone()
+        return int(row["id"])
+
+    def get_pipeline_runs(
+        self, user_id: str | None = None, limit: int = 20
+    ) -> list[dict[str, object]]:
+        """Fetch recent pipeline_runs rows, newest first."""
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                if user_id is not None:
+                    uid = _validate_user_id(user_id)
+                    cur.execute(
+                        """
+                        SELECT id, user_id, started_at, finished_at, rows_read,
+                               facts_written, facts_rejected, status, error
+                        FROM pipeline_runs
+                        WHERE user_id = %s
+                        ORDER BY id DESC
+                        LIMIT %s
+                        """,
+                        (uid, limit),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT id, user_id, started_at, finished_at, rows_read,
+                               facts_written, facts_rejected, status, error
+                        FROM pipeline_runs
+                        ORDER BY id DESC
+                        LIMIT %s
+                        """,
+                        (limit,),
+                    )
+                rows = cur.fetchall()
+        return [dict(r) for r in rows]
+
+    def list_users(self) -> list[str]:
+        """Return all known user_ids sorted alphabetically."""
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id FROM users ORDER BY id ASC")
+                rows = cur.fetchall()
+        return [r["id"] for r in rows]
+
+    def get_messages_for_user(
+        self, user_id: str, limit: int = 50
+    ) -> list[dict[str, object]]:
+        """Fetch recent messages with metadata for user_id, newest last."""
+        uid = _validate_user_id(user_id)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, user_id, role, content, created_at
+                    FROM messages
+                    WHERE user_id = %s
+                    ORDER BY id DESC
+                    LIMIT %s
+                    """,
+                    (uid, limit),
+                )
+                rows = cur.fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+    def get_facts_detailed(self, user_id: str) -> list[dict[str, object]]:
+        """Fetch facts with metadata (source_message_id, confidence, embedding status)."""
+        uid = _validate_user_id(user_id)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, user_id, fact, source_message_id, confidence,
+                           (embedding IS NOT NULL) AS has_embedding, created_at
+                    FROM facts
+                    WHERE user_id = %s
+                    ORDER BY id ASC
+                    """,
+                    (uid,),
+                )
+                rows = cur.fetchall()
+        return [dict(r) for r in rows]
+
+    def ping(self) -> bool:
+        """Run a lightweight SELECT 1 check to verify PostgreSQL connectivity."""
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                return cur.fetchone() is not None
+
 
 # --- Module-level shortcuts -------------------------------------------------
 _store = MemoryStore()
@@ -408,3 +620,72 @@ def delete_fact(user_id: str, fact_id: int) -> bool:
 def clear_facts(user_id: str) -> int:
     """Forward to MemoryStore.clear_facts."""
     return _store.clear_facts(user_id)
+
+
+def get_extraction_watermark(user_id: str) -> int:
+    """Forward to MemoryStore.get_extraction_watermark."""
+    return _store.get_extraction_watermark(user_id)
+
+
+def set_extraction_watermark(user_id: str, last_message_id: int) -> None:
+    """Forward to MemoryStore.set_extraction_watermark."""
+    _store.set_extraction_watermark(user_id, last_message_id)
+
+
+def get_messages_since(
+    user_id: str, after_message_id: int, limit: int = 100
+) -> list[dict[str, object]]:
+    """Forward to MemoryStore.get_messages_since."""
+    return _store.get_messages_since(user_id, after_message_id, limit=limit)
+
+
+def record_pipeline_run(
+    user_id: str | None,
+    started_at,
+    finished_at,
+    rows_read: int,
+    facts_written: int,
+    facts_rejected: int,
+    status: str,
+    error: str | None = None,
+) -> int:
+    """Forward to MemoryStore.record_pipeline_run."""
+    return _store.record_pipeline_run(
+        user_id,
+        started_at,
+        finished_at,
+        rows_read,
+        facts_written,
+        facts_rejected,
+        status,
+        error=error,
+    )
+
+
+def get_pipeline_runs(
+    user_id: str | None = None, limit: int = 20
+) -> list[dict[str, object]]:
+    """Forward to MemoryStore.get_pipeline_runs."""
+    return _store.get_pipeline_runs(user_id=user_id, limit=limit)
+
+
+def list_users() -> list[str]:
+    """Forward to MemoryStore.list_users."""
+    return _store.list_users()
+
+
+def get_messages_for_user(
+    user_id: str, limit: int = 50
+) -> list[dict[str, object]]:
+    """Forward to MemoryStore.get_messages_for_user."""
+    return _store.get_messages_for_user(user_id, limit=limit)
+
+
+def get_facts_detailed(user_id: str) -> list[dict[str, object]]:
+    """Forward to MemoryStore.get_facts_detailed."""
+    return _store.get_facts_detailed(user_id)
+
+
+def ping() -> bool:
+    """Forward to MemoryStore.ping."""
+    return _store.ping()
