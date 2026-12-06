@@ -8,13 +8,14 @@ Flow for every message:
 3. Build a system prompt that includes only those relevant facts as context
 4. Send everything to the LLM
 5. Save both the user's message and the assistant's reply
-6. Every few turns, ask the LLM to extract new durable facts and embed them
+6. Delegate incremental, watermarked fact extraction to fact_extractor.py
 """
 
 import os
 from dotenv import load_dotenv
 from groq import Groq
 import embeddings
+import fact_extractor
 import memory_db as db
 
 load_dotenv()
@@ -38,6 +39,16 @@ def get_client():
             )
         _client = Groq(api_key=api_key)
     return _client
+
+
+def initialize_storage() -> None:
+    """Initialize database schema idempotently via memory_db."""
+    db.init_db()
+
+
+def check_health() -> bool:
+    """Verify database connectivity for health checks."""
+    return db.ping()
 
 
 def retrieve_relevant_facts(
@@ -86,20 +97,20 @@ def build_system_prompt(
     return prompt
 
 
-def get_response(
+def chat_turn(
     user_id: str,
     user_message: str,
     top_k: int = DEFAULT_TOP_K,
-) -> str:
-    """Send user_id's message to the LLM with top-k relevant facts and recent history.
+    run_extraction: bool = False,
+) -> dict[str, object]:
+    """Process one chat turn and return reply, retrieved facts, and optional pipeline run.
 
     Uses reasoning_effort="low" and a larger max_tokens because gpt-oss-20b is
     a reasoning model: with a small budget it can spend every token thinking
-    and return an empty string. Error and empty replies are shown to the user
-    but nothing is saved for them (neither the reply nor the user message),
-    so they can't pollute future context.
+    and return an empty string. Error and empty replies are returned to the
+    caller without saving anything to the database.
     """
-    system_prompt = build_system_prompt(
+    system_prompt, retrieved_facts = build_system_prompt_with_facts(
         user_id, user_message=user_message, top_k=top_k
     )
     history = db.get_recent_messages(user_id, limit=9) + [
@@ -115,71 +126,85 @@ def get_response(
         )
         reply = (response.choices[0].message.content or "").strip()
     except Exception as e:
-        return f"[Error talking to the model: {e}]"
+        return {
+            "reply": f"[Error talking to the model: {e}]",
+            "retrieved_facts": retrieved_facts,
+            "saved": False,
+            "extraction_run": None,
+        }
 
     if not reply:
-        return "[The model returned an empty reply. Please try again.]"
+        return {
+            "reply": "[The model returned an empty reply. Please try again.]",
+            "retrieved_facts": retrieved_facts,
+            "saved": False,
+            "extraction_run": None,
+        }
 
     # Save the pair only after a good reply, so a failed call never leaves a
     # dangling user message that would confuse future context.
     db.save_message(user_id, "user", user_message)
     db.save_message(user_id, "assistant", reply)
-    return reply
+
+    extraction_run = None
+    if run_extraction:
+        extraction_run = extract_facts_from_conversation(user_id)
+
+    return {
+        "reply": reply,
+        "retrieved_facts": retrieved_facts,
+        "saved": True,
+        "extraction_run": extraction_run,
+    }
 
 
-def extract_facts_from_conversation(user_id: str) -> None:
-    """Ask the LLM to look at recent conversation for user_id and extract new
-    durable facts, embedding each stored fact for semantic retrieval.
-    """
-    history = db.get_recent_messages(user_id, 10)
-    if len(history) < 2:
-        return  # not enough conversation yet
+def get_response(
+    user_id: str,
+    user_message: str,
+    top_k: int = DEFAULT_TOP_K,
+) -> str:
+    """Send user_id's message to the LLM and return the assistant reply string."""
+    result = chat_turn(user_id, user_message, top_k=top_k, run_extraction=False)
+    return str(result["reply"])
 
-    conversation_text = "\n".join(
-        f"{m['role']}: {m['content']}" for m in history
-    )
 
-    existing_facts = db.get_all_facts(user_id)
-    existing_text = "\n".join(existing_facts) if existing_facts else "None yet."
+def extract_facts_from_conversation(user_id: str) -> dict[str, object]:
+    """Run incremental, quality-checked fact extraction for user_id."""
+    return fact_extractor.run_extraction_for_user(user_id)
 
-    extraction_prompt = f"""Here is a recent conversation:
 
-{conversation_text}
+def get_user_memory(user_id: str) -> list[dict[str, object]]:
+    """Return detailed stored facts for user_id."""
+    return db.get_facts_detailed(user_id)
 
-Here are facts already known about the user:
-{existing_text}
 
-Extract ONLY new, durable facts about the user worth remembering long-term
-(preferences, goals, skill level, ongoing projects, communication style).
-Do NOT repeat facts already known. Do NOT include one-off details that
-don't matter later.
+def delete_user_fact(user_id: str, fact_id: int) -> bool:
+    """Delete a single fact belonging to user_id."""
+    return db.delete_fact(user_id, fact_id)
 
-Reply with each new fact on its own line. If there are no new facts worth
-storing, reply with exactly: NONE
-"""
 
-    try:
-        response = get_client().chat.completions.create(
-            model=MODEL,
-            messages=[{"role": "user", "content": extraction_prompt}],
-            max_tokens=1000,
-            reasoning_effort="low",
-        )
-        result = (response.choices[0].message.content or "").strip()
-    except Exception as e:
-        print(f"[Fact extraction failed: {e}]")
-        return
+def clear_user_memory(user_id: str) -> int:
+    """Delete all stored facts for user_id and return count removed."""
+    return db.clear_facts(user_id)
 
-    if not result or result.upper() == "NONE":
-        return
 
-    known = {db.normalize_fact(f) for f in existing_facts}
-    new_facts = [
-        line.lstrip("-*• ").strip() for line in result.split("\n") if line.strip()
-    ]
-    for fact in new_facts:
-        norm = db.normalize_fact(fact)
-        if norm and norm not in known:
-            fact_vec = embeddings.embed_text(fact)
-            db.save_fact(user_id, fact, embedding=fact_vec)
-            known.add(norm)
+def list_known_users() -> list[str]:
+    """Return all user_ids stored in the database."""
+    return db.list_users()
+
+
+def get_user_messages(user_id: str, limit: int = 50) -> list[dict[str, object]]:
+    """Return recent messages with metadata for user_id."""
+    return db.get_messages_for_user(user_id, limit=limit)
+
+
+def get_pipeline_runs(
+    user_id: str | None = None, limit: int = 20
+) -> list[dict[str, object]]:
+    """Return recent fact-extraction pipeline_runs records."""
+    return db.get_pipeline_runs(user_id=user_id, limit=limit)
+
+
+def get_user_watermark(user_id: str) -> int:
+    """Return the last processed message id watermark for user_id."""
+    return db.get_extraction_watermark(user_id)
