@@ -1,26 +1,60 @@
-"""Tests for chat_engine per-user prompt construction, replies, and fact extraction."""
+"""Tests for chat_engine semantic retrieval, prompt construction, replies, and extraction."""
 
 import chat_engine
 import memory_db as db
 
 
-def test_system_prompt_without_facts_is_plain(store):
+def test_system_prompt_without_facts_is_plain(store, fake_embeddings):
     """Users with no facts receive the default system prompt."""
-    assert chat_engine.build_system_prompt("alice") == "You are a helpful assistant."
+    assert chat_engine.build_system_prompt("alice", "hello") == "You are a helpful assistant."
 
 
-def test_system_prompt_includes_only_target_user_facts(store):
-    """build_system_prompt injects only the requested user's facts."""
-    db.save_fact("alice", "is a data engineering intern")
-    db.save_fact("bob", "is a mobile developer")
+def test_system_prompt_retrieves_top_k_relevant_facts_for_user(store, fake_embeddings):
+    """build_system_prompt injects only the top-k semantically relevant facts for target user."""
+    db.save_fact("alice", "is learning SQL", embedding=fake_embeddings("is learning SQL"))
+    db.save_fact("alice", "prefers dark mode", embedding=fake_embeddings("prefers dark mode"))
+    db.save_fact("bob", "is a SQL DBA", embedding=fake_embeddings("is a SQL DBA"))
 
-    prompt = chat_engine.build_system_prompt("alice")
+    prompt = chat_engine.build_system_prompt("alice", "Help me write a SQL query", top_k=1)
 
-    assert "- is a data engineering intern" in prompt
-    assert "mobile developer" not in prompt
+    assert "- is learning SQL" in prompt
+    assert "prefers dark mode" not in prompt
+    assert "SQL DBA" not in prompt
 
 
-def test_successful_reply_saves_both_messages_for_user(store, fake_llm):
+def test_fact_from_50_messages_ago_is_retrieved_for_related_question(
+    store, fake_embeddings, fake_llm
+):
+    """A fact stored 50+ messages ago (outside recent history) is retrieved by similarity."""
+    db.save_fact(
+        "alice",
+        "User is severely allergic to peanuts",
+        embedding=fake_embeddings("User is severely allergic to peanuts"),
+    )
+    db.save_fact(
+        "alice",
+        "User prefers dark mode in editors",
+        embedding=fake_embeddings("User prefers dark mode in editors"),
+    )
+
+    # Add 55 unrelated messages so the allergy context is well beyond the 9-message history window.
+    for i in range(55):
+        db.save_message("alice", "user" if i % 2 == 0 else "assistant", f"Unrelated chat turn {i}")
+
+    client = fake_llm(reply="Avoid anything with peanuts.")
+    reply = chat_engine.get_response(
+        "alice", "What snacks should I avoid for my peanut allergy?", top_k=1
+    )
+
+    assert reply == "Avoid anything with peanuts."
+    sent_system = client.calls[0]["messages"][0]["content"]
+    assert "allergic to peanuts" in sent_system
+    assert "dark mode" not in sent_system
+    # Confirm recent history window only carried the latest 9 prior messages (+1 new user message)
+    assert len(client.calls[0]["messages"]) == 11
+
+
+def test_successful_reply_saves_both_messages_for_user(store, fake_embeddings, fake_llm):
     """A valid LLM reply persists both user and assistant messages under user_id."""
     fake_llm(reply="Hello there")
 
@@ -31,7 +65,7 @@ def test_successful_reply_saves_both_messages_for_user(store, fake_llm):
     assert db.get_recent_messages("bob") == []
 
 
-def test_llm_error_saves_nothing(store, fake_llm):
+def test_llm_error_saves_nothing(store, fake_embeddings, fake_llm):
     """An LLM exception returns an error string and saves no messages."""
     fake_llm(error=RuntimeError("network down"))
 
@@ -41,7 +75,7 @@ def test_llm_error_saves_nothing(store, fake_llm):
     assert db.get_recent_messages("alice") == []
 
 
-def test_empty_reply_saves_nothing(store, fake_llm):
+def test_empty_reply_saves_nothing(store, fake_embeddings, fake_llm):
     """An empty/whitespace LLM reply is rejected and saves no messages."""
     fake_llm(reply="   ")
 
@@ -49,7 +83,7 @@ def test_empty_reply_saves_nothing(store, fake_llm):
     assert db.get_recent_messages("alice") == []
 
 
-def test_new_user_message_is_sent_to_the_model(store, fake_llm):
+def test_new_user_message_is_sent_to_the_model(store, fake_embeddings, fake_llm):
     """The model receives system prompt + user's recent history + new message."""
     client = fake_llm(reply="ok")
 
@@ -62,20 +96,23 @@ def test_new_user_message_is_sent_to_the_model(store, fake_llm):
     assert client.calls[0]["max_tokens"] >= 1000
 
 
-def test_extraction_stores_new_facts_and_skips_duplicates(store, fake_llm):
-    """extract_facts_from_conversation deduplicates normalized facts per user."""
+def test_extraction_stores_new_facts_with_embeddings_and_skips_duplicates(
+    store, fake_embeddings, fake_llm
+):
+    """extract_facts_from_conversation embeds new facts and skips normalized duplicates."""
     db.save_message("alice", "user", "I like short answers")
     db.save_message("alice", "assistant", "Noted")
-    db.save_fact("alice", "likes short answers")
+    db.save_fact("alice", "likes short answers", embedding=fake_embeddings("likes short answers"))
     fake_llm(reply="- Likes Short Answers\n- is learning pandas\n")
 
     chat_engine.extract_facts_from_conversation("alice")
 
     assert db.get_all_facts("alice") == ["likes short answers", "is learning pandas"]
     assert db.get_all_facts("bob") == []
+    assert store.get_facts_missing_embeddings("alice") == []
 
 
-def test_extraction_none_stores_nothing(store, fake_llm):
+def test_extraction_none_stores_nothing(store, fake_embeddings, fake_llm):
     """NONE response from extraction stores no facts."""
     db.save_message("alice", "user", "hi")
     db.save_message("alice", "assistant", "hello")

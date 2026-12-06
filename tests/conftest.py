@@ -1,5 +1,6 @@
-"""Shared pytest fixtures for testing chat_engine, CLI, and memory_db."""
+"""Shared pytest fixtures for testing chat_engine, CLI, backfill, and memory_db."""
 
+import math
 import sys
 from pathlib import Path
 
@@ -7,11 +8,53 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import embeddings  # noqa: E402
 import memory_db  # noqa: E402
 
 
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    """Compute cosine similarity between two equal-length float vectors."""
+    dot = sum(x * y for x, y in zip(a, b))
+    norm_a = math.sqrt(sum(x * x for x in a))
+    norm_b = math.sqrt(sum(y * y for y in b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def deterministic_embed(text: str) -> list[float]:
+    """Produce a deterministic 384-d unit vector with topic buckets for fast tests."""
+    vec = [0.0] * embeddings.EMBEDDING_DIM
+    tokens = text.lower().split()
+    topic_buckets = {
+        "peanut": 0,
+        "peanuts": 0,
+        "allergy": 0,
+        "allergic": 0,
+        "snacks": 0,
+        "sql": 1,
+        "postgres": 1,
+        "data": 1,
+        "pandas": 1,
+        "python": 2,
+        "rust": 3,
+        "dark": 4,
+        "mode": 4,
+        "tea": 5,
+        "coffee": 5,
+    }
+    for tok in tokens:
+        clean = tok.strip(".,?!:;\"'()[]")
+        if not clean:
+            continue
+        idx = topic_buckets.get(clean, 10 + (sum(ord(c) for c in clean) % 300))
+        vec[idx] += 1.0
+    norm = math.sqrt(sum(x * x for x in vec)) or 1.0
+    return [x / norm for x in vec]
+
+
 class InMemoryStore:
-    """In-memory stand-in for MemoryStore so engine and CLI tests need no DB."""
+    """In-memory stand-in for MemoryStore so engine, backfill, and CLI tests need no DB."""
 
     def __init__(self):
         """Initialize empty per-user storage structures."""
@@ -54,8 +97,9 @@ class InMemoryStore:
         fact: str,
         source_message_id: int | None = None,
         confidence: float = 1.0,
+        embedding: list[float] | None = None,
     ) -> bool:
-        """Save a fact for user_id unless blank or normalized duplicate."""
+        """Save a fact and optional embedding for user_id unless blank or duplicate."""
         uid = self.ensure_user(user_id)
         clean = fact.strip()
         if not clean:
@@ -65,6 +109,8 @@ class InMemoryStore:
             f["user_id"] == uid and f["normalized_fact"] == norm for f in self.facts
         ):
             return False
+        if embedding is not None and len(embedding) != embeddings.EMBEDDING_DIM:
+            raise ValueError("Invalid embedding dimension")
         self._fact_seq += 1
         self.facts.append(
             {
@@ -74,9 +120,49 @@ class InMemoryStore:
                 "normalized_fact": norm,
                 "source_message_id": source_message_id,
                 "confidence": confidence,
+                "embedding": list(embedding) if embedding is not None else None,
             }
         )
         return True
+
+    def search_relevant_facts(
+        self,
+        user_id: str,
+        query_embedding: list[float],
+        top_k: int = 5,
+    ) -> list[dict[str, object]]:
+        """Return the top-k facts for user_id ranked by cosine similarity."""
+        uid = memory_db._validate_user_id(user_id)
+        if top_k <= 0:
+            return []
+        scored = []
+        for f in self.facts:
+            if f["user_id"] == uid and f["embedding"] is not None:
+                sim = _cosine_similarity(query_embedding, f["embedding"])
+                scored.append({"id": f["id"], "fact": f["fact"], "similarity": sim})
+        scored.sort(key=lambda item: (-item["similarity"], item["id"]))
+        return scored[:top_k]
+
+    def get_facts_missing_embeddings(
+        self, user_id: str | None = None
+    ) -> list[dict[str, object]]:
+        """Return facts lacking embeddings, optionally scoped to user_id."""
+        rows = []
+        for f in self.facts:
+            if f["embedding"] is None and (user_id is None or f["user_id"] == user_id):
+                rows.append({"id": f["id"], "user_id": f["user_id"], "fact": f["fact"]})
+        return rows
+
+    def update_fact_embedding(
+        self, user_id: str, fact_id: int, embedding: list[float]
+    ) -> bool:
+        """Update the embedding vector for a fact belonging to user_id."""
+        uid = memory_db._validate_user_id(user_id)
+        for f in self.facts:
+            if f["id"] == fact_id and f["user_id"] == uid:
+                f["embedding"] = list(embedding)
+                return True
+        return False
 
     def get_all_facts(self, user_id: str) -> list[str]:
         """Return all facts belonging to user_id."""
@@ -111,6 +197,18 @@ def store(monkeypatch):
     fresh = InMemoryStore()
     monkeypatch.setattr(memory_db, "_store", fresh)
     return fresh
+
+
+@pytest.fixture()
+def fake_embeddings(monkeypatch):
+    """Patch embeddings.embed_text and embed_texts with deterministic local vectors."""
+    monkeypatch.setattr(embeddings, "embed_text", deterministic_embed)
+    monkeypatch.setattr(
+        embeddings,
+        "embed_texts",
+        lambda texts: [deterministic_embed(t) for t in texts],
+    )
+    return deterministic_embed
 
 
 class FakeClient:

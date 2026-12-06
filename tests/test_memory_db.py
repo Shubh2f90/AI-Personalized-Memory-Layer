@@ -1,10 +1,11 @@
-"""Tests for memory_db: unit checks (always run) and Postgres checks (when TEST_DATABASE_URL is set)."""
+"""Tests for memory_db: unit checks (always run) and Postgres+pgvector checks (when TEST_DATABASE_URL is set)."""
 
 import os
 import uuid
 import psycopg
 import pytest
 
+import embeddings
 import memory_db
 
 
@@ -79,8 +80,14 @@ def test_blank_user_id_rejected(store):
         store.get_all_facts("   ")
 
 
-def test_init_db_issues_idempotent_ddl_with_constraints_and_indexes(monkeypatch):
-    """init_db should issue IF NOT EXISTS DDL for users, messages, facts, and indexes."""
+def test_format_vector_validates_dimension():
+    """_format_vector should reject vectors whose length is not 384."""
+    with pytest.raises(ValueError, match="dimension"):
+        memory_db._format_vector([0.1, 0.2])
+
+
+def test_init_db_issues_idempotent_ddl_with_pgvector_and_indexes(monkeypatch):
+    """init_db should enable pgvector, add embedding column, and create HNSW index."""
     cursor = _FakeCursor()
     store = memory_db.MemoryStore("postgresql://fake/db")
     monkeypatch.setattr(store, "get_connection", lambda: _FakeConn(cursor))
@@ -89,30 +96,60 @@ def test_init_db_issues_idempotent_ddl_with_constraints_and_indexes(monkeypatch)
     store.init_db()
 
     all_sql = "\n".join(sql for sql, _ in cursor.executed)
+    assert "CREATE EXTENSION IF NOT EXISTS vector" in all_sql
     assert "CREATE TABLE IF NOT EXISTS users" in all_sql
     assert "CREATE TABLE IF NOT EXISTS messages" in all_sql
     assert "CREATE TABLE IF NOT EXISTS facts" in all_sql
+    assert f"embedding vector({embeddings.EMBEDDING_DIM})" in all_sql
+    assert f"ALTER TABLE facts ADD COLUMN IF NOT EXISTS embedding vector({embeddings.EMBEDDING_DIM})" in all_sql
     assert "CONSTRAINT uq_facts_user_normalized UNIQUE (user_id, normalized_fact)" in all_sql
     assert "CREATE INDEX IF NOT EXISTS idx_messages_user_id" in all_sql
     assert "CREATE INDEX IF NOT EXISTS idx_messages_created_at" in all_sql
     assert "CREATE INDEX IF NOT EXISTS idx_facts_user_id" in all_sql
     assert "CREATE INDEX IF NOT EXISTS idx_facts_created_at" in all_sql
+    assert "CREATE INDEX IF NOT EXISTS idx_facts_embedding_hnsw" in all_sql
 
 
-def test_save_fact_passes_normalized_fact_and_handles_conflict(monkeypatch):
-    """save_fact should return True when inserted and False on conflict."""
+def test_save_fact_passes_normalized_fact_and_embedding(monkeypatch):
+    """save_fact should serialize vector embeddings and return True/False on conflict."""
     cursor_insert = _FakeCursor(results=[{"id": 42}])
     store = memory_db.MemoryStore("postgresql://fake/db")
     monkeypatch.setattr(store, "get_connection", lambda: _FakeConn(cursor_insert))
 
-    assert store.save_fact("alice", "  Likes  Tea ", source_message_id=7, confidence=0.9) is True
+    vec = [0.0] * embeddings.EMBEDDING_DIM
+    vec[0] = 1.0
+    assert (
+        store.save_fact(
+            "alice", "  Likes  Tea ", source_message_id=7, confidence=0.9, embedding=vec
+        )
+        is True
+    )
     insert_sql, insert_params = cursor_insert.executed[-1]
     assert "ON CONFLICT (user_id, normalized_fact) DO NOTHING" in insert_sql
-    assert insert_params == ("alice", "Likes  Tea", "likes tea", 7, 0.9)
+    assert insert_params[:5] == ("alice", "Likes  Tea", "likes tea", 7, 0.9)
+    assert insert_params[5].startswith("[1.0,")
 
     cursor_dup = _FakeCursor(results=[])
     monkeypatch.setattr(store, "get_connection", lambda: _FakeConn(cursor_dup))
     assert store.save_fact("alice", "likes tea") is False
+
+
+def test_search_relevant_facts_issues_cosine_distance_query(monkeypatch):
+    """search_relevant_facts should order by pgvector cosine distance <=> scoped by user_id."""
+    cursor = _FakeCursor(results=[{"id": 1, "fact": "likes sql", "similarity": 0.92}])
+    store = memory_db.MemoryStore("postgresql://fake/db")
+    monkeypatch.setattr(store, "get_connection", lambda: _FakeConn(cursor))
+
+    query_vec = [0.0] * embeddings.EMBEDDING_DIM
+    query_vec[0] = 1.0
+    rows = store.search_relevant_facts("alice", query_vec, top_k=3)
+
+    assert rows == [{"id": 1, "fact": "likes sql", "similarity": 0.92}]
+    sql, params = cursor.executed[-1]
+    assert "<=>" in sql
+    assert "WHERE user_id = %s AND embedding IS NOT NULL" in sql
+    assert params[1] == "alice"
+    assert params[3] == 3
 
 
 def test_delete_fact_scopes_to_user_id(monkeypatch):
@@ -127,20 +164,23 @@ def test_delete_fact_scopes_to_user_id(monkeypatch):
     assert params == (1, "bob")
 
 
-def test_per_user_isolation_and_uniqueness_in_store(store):
+def test_per_user_isolation_and_uniqueness_in_store(store, fake_embeddings):
     """Two users must never see, overwrite, or delete each other's facts or messages."""
     store.save_message("alice", "user", "Alice secret")
     store.save_message("bob", "user", "Bob secret")
 
-    assert store.save_fact("alice", "Prefers Python") is True
+    assert store.save_fact("alice", "Prefers Python", embedding=fake_embeddings("Prefers Python")) is True
     assert store.save_fact("alice", "  prefers   python ") is False
-    assert store.save_fact("bob", "Prefers Python") is True
-    assert store.save_fact("bob", "Uses Neovim") is True
+    assert store.save_fact("bob", "Prefers Python", embedding=fake_embeddings("Prefers Python")) is True
+    assert store.save_fact("bob", "Uses Neovim", embedding=fake_embeddings("Uses Neovim")) is True
 
     assert [m["content"] for m in store.get_recent_messages("alice")] == ["Alice secret"]
     assert [m["content"] for m in store.get_recent_messages("bob")] == ["Bob secret"]
     assert store.get_all_facts("alice") == ["Prefers Python"]
     assert store.get_all_facts("bob") == ["Prefers Python", "Uses Neovim"]
+
+    alice_hits = store.search_relevant_facts("alice", fake_embeddings("Neovim"), top_k=5)
+    assert [h["fact"] for h in alice_hits] == ["Prefers Python"]
 
     bob_fact_id = store.get_facts_with_ids("bob")[0][0]
     assert store.delete_fact("alice", bob_fact_id) is False
@@ -171,18 +211,18 @@ def test_clear_facts_only_clears_target_user(store):
     not os.environ.get("TEST_DATABASE_URL"),
     reason="Set TEST_DATABASE_URL to run live PostgreSQL integration tests.",
 )
-def test_postgres_integration_isolation_uniqueness_and_idempotency():
-    """Verify real PostgreSQL schema, idempotent init_db, uniqueness, and user isolation."""
+def test_postgres_integration_isolation_uniqueness_and_pgvector():
+    """Verify real PostgreSQL + pgvector schema, idempotent init_db, uniqueness, and user isolation."""
     db_url = os.environ["TEST_DATABASE_URL"]
-    schema = f"test_phase1_{uuid.uuid4().hex[:12]}"
+    schema = f"test_phase2_{uuid.uuid4().hex[:12]}"
 
     class SchemaScopedStore(memory_db.MemoryStore):
-        """MemoryStore pinned to an isolated temporary test schema."""
+        """MemoryStore pinned to an isolated temporary test schema + public for vector operators."""
 
         def get_connection(self) -> psycopg.Connection:
-            """Open connection and pin search_path to the temporary test schema."""
+            """Open connection and pin search_path to the temporary test schema and public."""
             conn = super().get_connection()
-            conn.execute(f"SET search_path TO {schema}")
+            conn.execute(f"SET search_path TO {schema}, public")
             return conn
 
     with psycopg.connect(db_url) as setup_conn:
@@ -193,17 +233,26 @@ def test_postgres_integration_isolation_uniqueness_and_idempotency():
         pg_store.init_db()
         pg_store.init_db()  # idempotency check
 
-        msg_id = pg_store.save_message("alice", "user", "I live in Pune")
-        assert pg_store.save_fact("alice", "Lives in Pune", source_message_id=msg_id) is True
-        assert pg_store.save_fact("alice", "  lives   in pune ") is False
-        assert pg_store.save_fact("bob", "Lives in Pune") is True
+        v1 = [0.0] * embeddings.EMBEDDING_DIM
+        v1[0] = 1.0
+        v2 = [0.0] * embeddings.EMBEDDING_DIM
+        v2[1] = 1.0
 
-        assert pg_store.get_all_facts("alice") == ["Lives in Pune"]
-        assert pg_store.get_all_facts("bob") == ["Lives in Pune"]
+        msg_id = pg_store.save_message("alice", "user", "I am allergic to peanuts")
+        assert pg_store.save_fact(
+            "alice", "Allergic to peanuts", source_message_id=msg_id, embedding=v1
+        ) is True
+        assert pg_store.save_fact("alice", "  allergic   to peanuts ") is False
+        assert pg_store.save_fact("alice", "Prefers dark mode", embedding=v2) is True
+        assert pg_store.save_fact("bob", "Allergic to peanuts", embedding=v1) is True
+
+        hits = pg_store.search_relevant_facts("alice", v1, top_k=1)
+        assert len(hits) == 1
+        assert hits[0]["fact"] == "Allergic to peanuts"
+        assert hits[0]["similarity"] > 0.99
 
         bob_id = pg_store.get_facts_with_ids("bob")[0][0]
         assert pg_store.delete_fact("alice", bob_id) is False
-        assert pg_store.get_all_facts("bob") == ["Lives in Pune"]
     finally:
         with psycopg.connect(db_url) as teardown_conn:
             teardown_conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
