@@ -3,22 +3,24 @@ chat_engine.py
 Handles talking to the LLM and the core "memory injection" logic.
 
 Flow for every message:
-1. Pull stored facts about the specific user (e.g. "user prefers direct answers")
-2. Pull recent conversation history for that user
-3. Build a system prompt that includes those facts as context
+1. Embed the user's current message and retrieve top-k relevant facts via cosine similarity
+2. Pull recent conversation turns for short-term continuity
+3. Build a system prompt that includes only those relevant facts as context
 4. Send everything to the LLM
 5. Save both the user's message and the assistant's reply
-6. Every few turns, ask the LLM to extract any new durable facts
+6. Every few turns, ask the LLM to extract new durable facts and embed them
 """
 
 import os
 from dotenv import load_dotenv
 from groq import Groq
+import embeddings
 import memory_db as db
 
 load_dotenv()
 
 MODEL = "openai/gpt-oss-20b"
+DEFAULT_TOP_K = 5
 
 _client = None
 
@@ -38,24 +40,58 @@ def get_client():
     return _client
 
 
-def build_system_prompt(user_id: str) -> str:
-    """Construct a system prompt that includes everything we know about user_id."""
-    facts = db.get_all_facts(user_id)
+def retrieve_relevant_facts(
+    user_id: str,
+    query: str,
+    top_k: int = DEFAULT_TOP_K,
+) -> list[dict[str, object]]:
+    """Embed query and fetch the top-k most similar facts for user_id."""
+    clean_query = (query or "").strip()
+    if not clean_query or top_k <= 0:
+        return []
+    query_vec = embeddings.embed_text(clean_query)
+    return db.search_relevant_facts(user_id, query_vec, top_k=top_k)
 
-    if not facts:
-        return "You are a helpful assistant."
 
-    facts_text = "\n".join(f"- {fact}" for fact in facts)
-    return (
+def build_system_prompt_with_facts(
+    user_id: str,
+    user_message: str = "",
+    top_k: int = DEFAULT_TOP_K,
+) -> tuple[str, list[dict[str, object]]]:
+    """Build the system prompt from top-k semantically relevant facts and return both."""
+    relevant = retrieve_relevant_facts(user_id, user_message, top_k=top_k)
+
+    if not relevant:
+        return "You are a helpful assistant.", []
+
+    facts_text = "\n".join(f"- {item['fact']}" for item in relevant)
+    prompt = (
         "You are a helpful assistant with memory of this user from past "
         "conversations. Use the following known facts naturally, without "
         "explicitly mentioning that you're using stored memory:\n\n"
         f"{facts_text}"
     )
+    return prompt, relevant
 
 
-def get_response(user_id: str, user_message: str) -> str:
-    """Send user_id's message to the LLM with their stored facts and recent history.
+def build_system_prompt(
+    user_id: str,
+    user_message: str = "",
+    top_k: int = DEFAULT_TOP_K,
+) -> str:
+    """Construct a system prompt containing the top-k relevant facts for user_message."""
+    prompt, _ = build_system_prompt_with_facts(
+        user_id, user_message=user_message, top_k=top_k
+    )
+    return prompt
+
+
+def get_response(
+    user_id: str,
+    user_message: str,
+    top_k: int = DEFAULT_TOP_K,
+) -> str:
+    """Send user_id's message to the LLM with top-k relevant facts and recent history.
 
     Uses reasoning_effort="low" and a larger max_tokens because gpt-oss-20b is
     a reasoning model: with a small budget it can spend every token thinking
@@ -63,7 +99,9 @@ def get_response(user_id: str, user_message: str) -> str:
     but nothing is saved for them (neither the reply nor the user message),
     so they can't pollute future context.
     """
-    system_prompt = build_system_prompt(user_id)
+    system_prompt = build_system_prompt(
+        user_id, user_message=user_message, top_k=top_k
+    )
     history = db.get_recent_messages(user_id, limit=9) + [
         {"role": "user", "content": user_message}
     ]
@@ -91,7 +129,7 @@ def get_response(user_id: str, user_message: str) -> str:
 
 def extract_facts_from_conversation(user_id: str) -> None:
     """Ask the LLM to look at recent conversation for user_id and extract new
-    durable facts about the user (preferences, goals, skill level, etc).
+    durable facts, embedding each stored fact for semantic retrieval.
     """
     history = db.get_recent_messages(user_id, 10)
     if len(history) < 2:
@@ -142,5 +180,6 @@ storing, reply with exactly: NONE
     for fact in new_facts:
         norm = db.normalize_fact(fact)
         if norm and norm not in known:
-            db.save_fact(user_id, fact)
+            fact_vec = embeddings.embed_text(fact)
+            db.save_fact(user_id, fact, embedding=fact_vec)
             known.add(norm)
