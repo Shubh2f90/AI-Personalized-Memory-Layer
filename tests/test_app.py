@@ -19,6 +19,13 @@ def test_app_renders_with_user_data_and_pipeline_runs(
         source_message_id=msg_id,
         embedding=fake_embeddings("Prefers Python"),
     )
+    db.save_goal(
+        "alice",
+        "Ship AI Memory Layer",
+        priority="high",
+        source_message_id=msg_id,
+        embedding=fake_embeddings("Ship AI Memory Layer"),
+    )
     db.set_extraction_watermark("alice", msg_id)
     db.record_pipeline_run("alice", None, None, 1, 1, 0, "success", None)
 

@@ -64,25 +64,48 @@ def retrieve_relevant_facts(
     return db.search_relevant_facts(user_id, query_vec, top_k=top_k)
 
 
+def retrieve_relevant_goals(
+    user_id: str,
+    query: str = "",
+    top_k: int = 3,
+) -> list[dict[str, object]]:
+    """Fetch top-k active goals for user_id, ranked semantically when query is non-empty."""
+    if top_k <= 0:
+        return []
+    clean_query = (query or "").strip()
+    if clean_query:
+        query_vec = embeddings.embed_text(clean_query)
+        return db.search_relevant_goals(user_id, query_vec, top_k=top_k)
+    return db.get_active_goals(user_id)[:top_k]
+
+
 def build_system_prompt_with_facts(
     user_id: str,
     user_message: str = "",
     top_k: int = DEFAULT_TOP_K,
 ) -> tuple[str, list[dict[str, object]]]:
-    """Build the system prompt from top-k semantically relevant facts and return both."""
+    """Build the system prompt from top-k semantically relevant facts & active goals."""
     relevant = retrieve_relevant_facts(user_id, user_message, top_k=top_k)
+    goals = retrieve_relevant_goals(user_id, user_message, top_k=3)
 
-    if not relevant:
+    if not relevant and not goals:
         return "You are a helpful assistant.", []
 
-    facts_text = "\n".join(f"- {item['fact']}" for item in relevant)
-    prompt = (
+    sections = [
         "You are a helpful assistant with memory of this user from past "
-        "conversations. Use the following known facts naturally, without "
-        "explicitly mentioning that you're using stored memory:\n\n"
-        f"{facts_text}"
-    )
-    return prompt, relevant
+        "conversations. Use the following known context naturally, without "
+        "explicitly mentioning that you're using stored memory:"
+    ]
+    if relevant:
+        facts_text = "\n".join(f"- {item['fact']}" for item in relevant)
+        sections.append(facts_text)
+    if goals:
+        goals_text = "\n".join(
+            f"- [{g.get('priority', 'medium')}] {g['goal']}" for g in goals
+        )
+        sections.append(f"Active goals:\n{goals_text}")
+
+    return "\n\n".join(sections), relevant
 
 
 def build_system_prompt(
@@ -90,7 +113,7 @@ def build_system_prompt(
     user_message: str = "",
     top_k: int = DEFAULT_TOP_K,
 ) -> str:
-    """Construct a system prompt containing the top-k relevant facts for user_message."""
+    """Construct a system prompt containing the top-k relevant facts and active goals."""
     prompt, _ = build_system_prompt_with_facts(
         user_id, user_message=user_message, top_k=top_k
     )
@@ -103,7 +126,7 @@ def chat_turn(
     top_k: int = DEFAULT_TOP_K,
     run_extraction: bool = False,
 ) -> dict[str, object]:
-    """Process one chat turn and return reply, retrieved facts, and optional pipeline run.
+    """Process one chat turn and return reply, retrieved facts/goals, and optional pipeline run.
 
     Uses reasoning_effort="low" and a larger max_tokens because gpt-oss-20b is
     a reasoning model: with a small budget it can spend every token thinking
@@ -113,6 +136,7 @@ def chat_turn(
     system_prompt, retrieved_facts = build_system_prompt_with_facts(
         user_id, user_message=user_message, top_k=top_k
     )
+    retrieved_goals = retrieve_relevant_goals(user_id, user_message, top_k=3)
     history = db.get_recent_messages(user_id, limit=9) + [
         {"role": "user", "content": user_message}
     ]
@@ -129,6 +153,7 @@ def chat_turn(
         return {
             "reply": f"[Error talking to the model: {e}]",
             "retrieved_facts": retrieved_facts,
+            "retrieved_goals": retrieved_goals,
             "saved": False,
             "extraction_run": None,
         }
@@ -137,6 +162,7 @@ def chat_turn(
         return {
             "reply": "[The model returned an empty reply. Please try again.]",
             "retrieved_facts": retrieved_facts,
+            "retrieved_goals": retrieved_goals,
             "saved": False,
             "extraction_run": None,
         }
@@ -153,6 +179,7 @@ def chat_turn(
     return {
         "reply": reply,
         "retrieved_facts": retrieved_facts,
+        "retrieved_goals": retrieved_goals,
         "saved": True,
         "extraction_run": extraction_run,
     }
@@ -169,13 +196,27 @@ def get_response(
 
 
 def extract_facts_from_conversation(user_id: str) -> dict[str, object]:
-    """Run incremental, quality-checked fact extraction for user_id."""
+    """Run incremental, quality-checked fact & goal extraction for user_id."""
     return fact_extractor.run_extraction_for_user(user_id)
 
 
 def get_user_memory(user_id: str) -> list[dict[str, object]]:
     """Return detailed stored facts for user_id."""
     return db.get_facts_detailed(user_id)
+
+
+def reinforce_user_fact(
+    user_id: str, fact_id: int, boost: float = 0.1
+) -> float | None:
+    """Boost confidence for a user's fact."""
+    return db.reinforce_fact(user_id, fact_id, boost=boost)
+
+
+def decay_user_fact(
+    user_id: str, fact_id: int, penalty: float = 0.3
+) -> dict[str, object] | None:
+    """Decay confidence for a user's fact and archive if below threshold."""
+    return db.decay_fact(user_id, fact_id, penalty=penalty)
 
 
 def delete_user_fact(user_id: str, fact_id: int) -> bool:
@@ -186,6 +227,34 @@ def delete_user_fact(user_id: str, fact_id: int) -> bool:
 def clear_user_memory(user_id: str) -> int:
     """Delete all stored facts for user_id and return count removed."""
     return db.clear_facts(user_id)
+
+
+def add_user_goal(
+    user_id: str, goal: str, priority: str = "medium"
+) -> int | None:
+    """Embed and store a new active goal for user_id."""
+    clean = (goal or "").strip()
+    if not clean:
+        return None
+    vec = embeddings.embed_text(clean)
+    return db.save_goal(user_id, clean, priority=priority, embedding=vec)
+
+
+def get_user_goals(
+    user_id: str, status: str | None = None
+) -> list[dict[str, object]]:
+    """Return goals for user_id, optionally filtered by status."""
+    return db.get_goals(user_id, status=status)
+
+
+def update_user_goal_status(user_id: str, goal_id: int, status: str) -> bool:
+    """Update a goal's status ('active', 'completed', 'paused')."""
+    return db.update_goal_status(user_id, goal_id, status)
+
+
+def delete_user_goal(user_id: str, goal_id: int) -> bool:
+    """Delete a goal belonging to user_id."""
+    return db.delete_goal(user_id, goal_id)
 
 
 def list_known_users() -> list[str]:

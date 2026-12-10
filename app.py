@@ -105,6 +105,12 @@ def render_chat_tab(user_id: str, top_k: int, auto_extract: bool) -> None:
                         f"*(cosine similarity: `{item['similarity']:.3f}`)*"
                     )
 
+    last_goals = st.session_state.get("last_goals_by_user", {}).get(user_id)
+    if last_goals:
+        with st.expander(f"Active goals injected ({len(last_goals)})", expanded=False):
+            for g in last_goals:
+                st.markdown(f"- **[#{g['id']}]** `[{g['priority']}]` {g['goal']}")
+
     prompt = st.chat_input(f"Message assistant as {user_id}...")
     if prompt:
         result = engine.chat_turn(
@@ -114,11 +120,77 @@ def render_chat_tab(user_id: str, top_k: int, auto_extract: bool) -> None:
             run_extraction=auto_extract,
         )
         st.session_state["last_retrieved_by_user"][user_id] = result["retrieved_facts"]
+        st.session_state.setdefault("last_goals_by_user", {})[user_id] = result.get(
+            "retrieved_goals", []
+        )
         st.rerun()
 
 
+def render_goals_and_confidence_tab(user_id: str) -> None:
+    """Render interactive Goal-Tracking and Fact Confidence controls."""
+    st.subheader(f"Goals & Confidence Scoring — `{user_id}`")
+
+    col_goals, col_conf = st.columns(2)
+
+    with col_goals:
+        st.markdown("#### Active & Tracked Goals")
+        with st.form("add_goal_form", clear_on_submit=True):
+            g_col1, g_col2 = st.columns([3, 1])
+            goal_text = g_col1.text_input("New goal")
+            priority = g_col2.selectbox("Priority", options=["high", "medium", "low"], index=1)
+            if st.form_submit_button("Add Goal") and goal_text.strip():
+                gid = engine.add_user_goal(user_id, goal_text, priority=priority)
+                if gid is not None:
+                    st.success(f"Added goal #{gid}.")
+                    st.rerun()
+                else:
+                    st.info("Goal already exists or was blank.")
+
+        goals = engine.get_user_goals(user_id)
+        if not goals:
+            st.caption("No goals tracked for this user yet.")
+        for g in goals:
+            badge = {"active": "🟢", "paused": "🟡", "completed": "✅"}.get(str(g["status"]), "•")
+            c1, c2, c3, c4 = st.columns([4, 1.2, 1.2, 0.8])
+            c1.markdown(
+                f"{badge} **[#{g['id']}]** {g['goal']} *(status: `{g['status']}`, priority: `{g['priority']}`)*"
+            )
+            if g["status"] != "completed" and c2.button("Done", key=f"goal_done_{g['id']}"):
+                engine.update_user_goal_status(user_id, int(g["id"]), "completed")
+                st.rerun()
+            if g["status"] == "active" and c3.button("Pause", key=f"goal_pause_{g['id']}"):
+                engine.update_user_goal_status(user_id, int(g["id"]), "paused")
+                st.rerun()
+            elif g["status"] != "active" and c3.button("Resume", key=f"goal_act_{g['id']}"):
+                engine.update_user_goal_status(user_id, int(g["id"]), "active")
+                st.rerun()
+            if c4.button("🗑️", key=f"goal_del_{g['id']}"):
+                engine.delete_user_goal(user_id, int(g["id"]))
+                st.rerun()
+
+    with col_conf:
+        st.markdown("#### Fact Confidence Scoring")
+        facts = engine.get_user_memory(user_id)
+        if not facts:
+            st.caption("No active facts stored for this user yet.")
+        for f in facts:
+            c1, c2, c3, c4 = st.columns([4, 1, 1, 0.8])
+            conf_val = float(f.get("confidence", 1.0))
+            reinf = int(f.get("reinforcement_count", 1))
+            c1.markdown(f"**[#{f['id']}]** {f['fact']} *(conf=`{conf_val:.2f}`, {reinf}x)*")
+            if c2.button("+0.1", key=f"fact_reinf_{f['id']}"):
+                engine.reinforce_user_fact(user_id, int(f["id"]))
+                st.rerun()
+            if c3.button("-0.3", key=f"fact_decay_{f['id']}"):
+                engine.decay_user_fact(user_id, int(f["id"]))
+                st.rerun()
+            if c4.button("🗑️", key=f"fact_del_{f['id']}"):
+                engine.delete_user_fact(user_id, int(f["id"]))
+                st.rerun()
+
+
 def render_pipeline_tab(user_id: str) -> None:
-    """Render pipeline_runs metrics/table and both underlying tables (facts & messages)."""
+    """Render pipeline_runs metrics/table and underlying tables (facts, goals & messages)."""
     st.subheader("Data Pipeline & Memory Inspector")
 
     watermark = engine.get_user_watermark(user_id)
@@ -156,6 +228,14 @@ def render_pipeline_tab(user_id: str) -> None:
         else:
             st.caption("No messages stored for this user yet.")
 
+    st.divider()
+    st.markdown(f"#### `goals` table (`{user_id}`)")
+    goals_rows = engine.get_user_goals(user_id)
+    if goals_rows:
+        st.dataframe(goals_rows, use_container_width=True, hide_index=True)
+    else:
+        st.caption("No goals stored for this user yet.")
+
 
 def main() -> None:
     """Configure Streamlit page and render the memory layer dashboard."""
@@ -166,7 +246,7 @@ def main() -> None:
     )
     st.title("AI Personalized Memory Layer")
     st.caption(
-        "Per-user semantic memory with pgvector retrieval and incremental Pydantic-checked extraction."
+        "Per-user semantic memory with pgvector retrieval, confidence scoring, goal tracking, and incremental extraction."
     )
 
     missing = check_env_ready()
@@ -180,9 +260,13 @@ def main() -> None:
     ensure_initialized()
     user_id, top_k, auto_extract = render_sidebar()
 
-    chat_tab, pipeline_tab = st.tabs(["Chat & Injected Facts", "Pipeline & Tables"])
+    chat_tab, goals_tab, pipeline_tab = st.tabs(
+        ["Chat & Injected Facts", "Goals & Confidence", "Pipeline & Tables"]
+    )
     with chat_tab:
         render_chat_tab(user_id, top_k, auto_extract)
+    with goals_tab:
+        render_goals_and_confidence_tab(user_id)
     with pipeline_tab:
         render_pipeline_tab(user_id)
 

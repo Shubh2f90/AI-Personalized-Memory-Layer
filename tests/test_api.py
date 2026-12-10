@@ -110,3 +110,46 @@ def test_chat_rejects_blank_user_or_message(store):
     with TestClient(api.app) as client:
         resp = client.post("/chat", json={"user_id": "   ", "message": "hello"})
     assert resp.status_code == 422
+
+
+def test_api_confidence_and_goal_endpoints(store, fake_embeddings):
+    """API supports fact reinforce/decay/delete and full goal CRUD with user isolation."""
+    db.save_fact(
+        "alice",
+        "Uses FastAPI",
+        confidence=0.5,
+        embedding=fake_embeddings("Uses FastAPI"),
+    )
+    fid = db.get_facts_with_ids("alice")[0][0]
+
+    with TestClient(api.app) as client:
+        assert "/goals/{user_id}" in client.get("/openapi.json").json()["paths"]
+
+        reinf = client.post(f"/memory/alice/facts/{fid}/reinforce", json={"amount": 0.2})
+        assert reinf.status_code == 200
+        assert reinf.json()["confidence"] == 0.7
+
+        decayed = client.post(f"/memory/alice/facts/{fid}/decay", json={"amount": 0.6})
+        assert decayed.status_code == 200
+        assert decayed.json()["archived"] is True
+
+        # Bob cannot reinforce or delete Alice's fact
+        assert client.post(f"/memory/bob/facts/{fid}/reinforce").status_code == 404
+        assert client.delete(f"/memory/bob/facts/{fid}").status_code == 404
+        assert client.delete(f"/memory/alice/facts/{fid}").status_code == 200
+
+        g_res = client.post(
+            "/goals/alice", json={"goal": "Finish Phase 4", "priority": "high"}
+        )
+        assert g_res.status_code == 201
+        gid = g_res.json()["goal_id"]
+
+        listed = client.get("/goals/alice", params={"goal_status": "active"}).json()
+        assert len(listed["goals"]) == 1
+
+        patched = client.patch(f"/goals/alice/{gid}", json={"status": "completed"})
+        assert patched.status_code == 200
+        assert patched.json()["status"] == "completed"
+
+        assert client.delete(f"/goals/bob/{gid}").status_code == 404
+        assert client.delete(f"/goals/alice/{gid}").status_code == 200

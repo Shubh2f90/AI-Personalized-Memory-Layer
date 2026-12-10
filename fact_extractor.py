@@ -48,10 +48,42 @@ class ExtractedFact(BaseModel):
         return cleaned
 
 
+class ExtractedGoal(BaseModel):
+    """Schema for a single candidate active goal emitted by the LLM."""
+
+    goal: str = Field(..., min_length=1, max_length=MAX_FACT_LENGTH)
+    priority: str = Field(default="medium")
+    confidence: float = Field(default=0.9, ge=0.0, le=1.0)
+    source_message_id: int | None = None
+
+    @field_validator("goal", mode="before")
+    @classmethod
+    def _clean_non_empty_goal(cls, value: Any) -> str:
+        """Strip whitespace and reject non-string or blank goals."""
+        if not isinstance(value, str):
+            raise ValueError("goal must be a string")
+        cleaned = " ".join(value.strip().split())
+        if not cleaned:
+            raise ValueError("goal must not be empty")
+        if len(cleaned) > MAX_FACT_LENGTH:
+            raise ValueError(f"goal exceeds max length of {MAX_FACT_LENGTH}")
+        return cleaned
+
+    @field_validator("priority", mode="before")
+    @classmethod
+    def _clean_priority(cls, value: Any) -> str:
+        """Normalize goal priority into low/medium/high."""
+        return db._normalize_priority(str(value) if value is not None else "medium")
+
+
 class ExtractionEnvelope(BaseModel):
     """Top-level JSON structure returned by the extraction prompt."""
 
     facts: list[Any] = Field(default_factory=list)
+    reinforced_fact_ids: list[int] = Field(default_factory=list)
+    corrected_fact_ids: list[int] = Field(default_factory=list)
+    goals: list[Any] = Field(default_factory=list)
+    completed_goal_ids: list[int] = Field(default_factory=list)
 
 
 def _strip_code_fences(raw: str) -> str:
@@ -116,30 +148,79 @@ def validate_candidates(
     return accepted, rejected
 
 
+def validate_goal_candidates(
+    candidates: list[Any],
+    existing_goals: list[str],
+    valid_message_ids: set[int] | None = None,
+) -> list[ExtractedGoal]:
+    """Validate candidate goals with Pydantic and deduplicate after normalization."""
+    seen = {db.normalize_fact(g) for g in existing_goals}
+    accepted: list[ExtractedGoal] = []
+
+    for idx, raw_item in enumerate(candidates):
+        try:
+            item = ExtractedGoal.model_validate(raw_item)
+        except ValidationError as exc:
+            logger.warning("Rejected candidate goal #%d (%s): %s", idx, raw_item, exc)
+            continue
+
+        norm = db.normalize_fact(item.goal)
+        if norm in seen:
+            continue
+
+        if (
+            valid_message_ids is not None
+            and item.source_message_id is not None
+            and item.source_message_id not in valid_message_ids
+        ):
+            item = item.model_copy(update={"source_message_id": None})
+
+        seen.add(norm)
+        accepted.append(item)
+
+    return accepted
+
+
 def _build_extraction_prompt(
     messages: list[dict[str, object]],
-    existing_facts: list[str],
+    existing_facts_with_ids: list[tuple[int, str]],
+    active_goals: list[dict[str, object]],
 ) -> str:
     """Build a structured JSON extraction prompt from incremental messages."""
     conversation_text = "\n".join(
         f"[{m['id']}] {m['role']}: {m['content']}" for m in messages
     )
-    existing_text = "\n".join(f"- {f}" for f in existing_facts) if existing_facts else "None yet."
+    existing_text = (
+        "\n".join(f"[{fid}] {f}" for fid, f in existing_facts_with_ids)
+        if existing_facts_with_ids
+        else "None yet."
+    )
+    goals_text = (
+        "\n".join(f"[{g['id']}] ({g.get('priority', 'medium')}) {g['goal']}" for g in active_goals)
+        if active_goals
+        else "None yet."
+    )
 
-    return f"""Extract ONLY new, durable facts about the user from these new messages
-(preferences, goals, skill level, ongoing projects, communication style).
-Do NOT repeat already known facts. Do NOT include one-off chat filler.
+    return f"""Extract durable user updates from these new messages:
+1. New durable facts (preferences, skill level, ongoing projects, personal context) into "facts". Do NOT repeat already known facts or one-off chat filler.
+2. IDs of existing facts clearly confirmed/reinforced in "reinforced_fact_ids".
+3. IDs of existing facts contradicted or outdated by new messages in "corrected_fact_ids".
+4. Concrete ongoing objectives into "goals" (priority: high/medium/low).
+5. IDs of active goals the user completed or dropped in "completed_goal_ids".
 
 Already known facts:
 {existing_text}
+
+Active goals:
+{goals_text}
 
 New messages:
 {conversation_text}
 
 Return ONLY valid JSON matching this exact schema (no prose, no extra keys):
-{{"facts": [{{"fact": "short durable fact under {MAX_FACT_LENGTH} chars", "confidence": 0.9, "source_message_id": 123}}]}}
+{{"facts": [{{"fact": "short durable fact under {MAX_FACT_LENGTH} chars", "confidence": 0.9, "source_message_id": 123}}], "reinforced_fact_ids": [], "corrected_fact_ids": [], "goals": [{{"goal": "active objective", "priority": "medium", "source_message_id": 123}}], "completed_goal_ids": []}}
 
-If there are no new durable facts, return:
+If nothing changed, return:
 {{"facts": []}}
 """
 
@@ -148,7 +229,7 @@ def run_extraction_for_user(
     user_id: str,
     client=None,
 ) -> dict[str, object]:
-    """Run incremental, idempotent fact extraction for user_id and log pipeline_runs."""
+    """Run incremental, idempotent fact & goal extraction for user_id and log pipeline_runs."""
     started_at = datetime.now(timezone.utc)
     watermark = db.get_extraction_watermark(user_id)
     new_messages = db.get_messages_since(user_id, watermark)
@@ -172,6 +253,10 @@ def run_extraction_for_user(
             "rows_read": 0,
             "facts_written": 0,
             "facts_rejected": 0,
+            "facts_reinforced": 0,
+            "facts_decayed": 0,
+            "goals_written": 0,
+            "goals_completed": 0,
             "status": "noop",
             "watermark": watermark,
             "error": None,
@@ -182,8 +267,11 @@ def run_extraction_for_user(
 
         client = chat_engine.get_client()
 
-    existing_facts = db.get_all_facts(user_id)
-    prompt = _build_extraction_prompt(new_messages, existing_facts)
+    existing_facts_with_ids = db.get_facts_with_ids(user_id)
+    existing_facts = [fact for _, fact in existing_facts_with_ids]
+    active_goals = db.get_active_goals(user_id)
+    existing_goal_texts = [str(g["goal"]) for g in active_goals]
+    prompt = _build_extraction_prompt(new_messages, existing_facts_with_ids, active_goals)
     valid_msg_ids = {int(m["id"]) for m in new_messages}
 
     try:
@@ -215,6 +303,36 @@ def run_extraction_for_user(
                 rejected += 1
                 logger.warning("DB rejected duplicate fact on insert: %r", item.fact)
 
+        reinforced = sum(
+            1 for fid in envelope.reinforced_fact_ids if db.reinforce_fact(user_id, fid) is not None
+        )
+        decayed = sum(
+            1 for fid in envelope.corrected_fact_ids if db.decay_fact(user_id, fid) is not None
+        )
+
+        accepted_goals = validate_goal_candidates(
+            envelope.goals, existing_goal_texts, valid_message_ids=valid_msg_ids
+        )
+        goals_written = 0
+        for goal_item in accepted_goals:
+            g_vec = embeddings.embed_text(goal_item.goal)
+            gid = db.save_goal(
+                user_id,
+                goal_item.goal,
+                priority=goal_item.priority,
+                confidence=goal_item.confidence,
+                source_message_id=goal_item.source_message_id,
+                embedding=g_vec,
+            )
+            if gid is not None:
+                goals_written += 1
+
+        goals_completed = sum(
+            1
+            for gid in envelope.completed_goal_ids
+            if db.update_goal_status(user_id, gid, "completed")
+        )
+
         new_watermark = max(valid_msg_ids)
         db.set_extraction_watermark(user_id, new_watermark)
         finished_at = datetime.now(timezone.utc)
@@ -234,6 +352,10 @@ def run_extraction_for_user(
             "rows_read": rows_read,
             "facts_written": written,
             "facts_rejected": rejected,
+            "facts_reinforced": reinforced,
+            "facts_decayed": decayed,
+            "goals_written": goals_written,
+            "goals_completed": goals_completed,
             "status": "success",
             "watermark": new_watermark,
             "error": None,
@@ -257,6 +379,10 @@ def run_extraction_for_user(
             "rows_read": rows_read,
             "facts_written": 0,
             "facts_rejected": 0,
+            "facts_reinforced": 0,
+            "facts_decayed": 0,
+            "goals_written": 0,
+            "goals_completed": 0,
             "status": "failed",
             "watermark": watermark,
             "error": str(exc),

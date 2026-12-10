@@ -54,7 +54,8 @@ All tables are created idempotently by `memory_db.init_db()` with foreign keys a
 | --- | --- | --- |
 | `users` | Per-user isolation anchor | `id TEXT PRIMARY KEY`, `created_at TIMESTAMPTZ` |
 | `messages` | Raw per-user conversation turns | `id BIGSERIAL PK`, `user_id FK -> users(id)`, `role`, `content`, `created_at` |
-| `facts` | Durable extracted memories + vectors | `id BIGSERIAL PK`, `user_id FK`, `fact`, `normalized_fact`, `source_message_id FK -> messages(id)`, `confidence`, `embedding vector(384)`, `UNIQUE (user_id, normalized_fact)`, HNSW cosine index |
+| `facts` | Durable extracted memories + vectors + confidence | `id BIGSERIAL PK`, `user_id FK`, `fact`, `normalized_fact`, `source_message_id FK -> messages(id)`, `confidence`, `reinforcement_count`, `is_active`, `embedding vector(384)`, `last_reinforced_at`, `UNIQUE (user_id, normalized_fact)`, HNSW cosine index |
+| `goals` | Active/paused/completed user goals | `id BIGSERIAL PK`, `user_id FK`, `goal`, `normalized_goal`, `status`, `priority`, `confidence`, `embedding vector(384)`, `completed_at`, `UNIQUE (user_id, normalized_goal)`, HNSW cosine index |
 | `extraction_watermarks` | Idempotent incremental cursor | `user_id PK/FK`, `last_processed_message_id BIGINT`, `updated_at` |
 | `pipeline_runs` | Audit log for extraction jobs | `id BIGSERIAL PK`, `user_id FK`, `started_at`, `finished_at`, `rows_read`, `facts_written`, `facts_rejected`, `status`, `error` |
 
@@ -65,20 +66,22 @@ All tables are created idempotently by `memory_db.init_db()` with foreign keys a
 ```mermaid
 flowchart LR
     M["New user message"] --> E1["Embed message (all-MiniLM-L6-v2)"]
-    E1 --> S["pgvector cosine search (top-k for user_id)"]
-    S --> P["Inject relevant facts into system prompt"]
+    E1 --> S["pgvector cosine + confidence search (top-k facts & goals)"]
+    S --> P["Inject relevant facts & active goals into system prompt"]
     P --> L["Call openai/gpt-oss-20b (reasoning_effort=low)"]
     L -->|Non-empty reply| W["Persist user + assistant messages"]
     W --> WM["Read messages where id > last_processed_message_id"]
-    WM --> J["LLM emits JSON facts"]
+    WM --> J["LLM emits JSON facts, goals, confirmations & corrections"]
     J --> V["Pydantic + normalized dedup checks"]
-    V -->|Valid| SF["Embed & INSERT ON CONFLICT DO NOTHING"]
+    V -->|Valid fact / goal| SF["Embed & INSERT ON CONFLICT DO NOTHING"]
+    V -->|Confirmed / Corrected| CF["Reinforce confidence or decay/archive below 0.15"]
     V -->|Invalid / Duplicate| RJ["Log & increment facts_rejected"]
     SF --> ADV["Advance watermark & write pipeline_runs row"]
 ```
 
 1. **Idempotency**: Running extraction twice without new messages reads `0` rows, skips the LLM call, writes `0` facts, and logs a `noop` run. Failed runs never advance the watermark.
-2. **Quality checks**: `fact_extractor.ExtractedFact` rejects empty facts, facts exceeding 200 characters, out-of-range confidence (`< 0` or `> 1`), and normalized duplicates (trimmed, space-collapsed, lowercased).
+2. **Quality checks**: `fact_extractor.ExtractedFact` and `ExtractedGoal` reject empty strings, entries exceeding 200 characters, out-of-range confidence (`< 0` or `> 1`), and normalized duplicates (trimmed, space-collapsed, lowercased).
+3. **Confidence scoring & contradiction decay**: Confirmed facts are reinforced (`+0.1` up to `1.0`), while corrected/outdated facts decay (`-0.3`) and are archived (`is_active = FALSE`) once confidence drops below `0.15`.
 
 ---
 
@@ -99,7 +102,7 @@ flowchart LR
 
 ### 2. Recency vs. Relevance
 Chat history windows (`limit=9`) handle immediate turn-to-turn flow ("what did I just say?"), while long-term user attributes stated 50+ turns earlier fall out of recency completely. Conversely, injecting *every* stored fact into the system prompt does not scale.
-- **Mitigation**: Long-term facts are stored separately, embedded with `all-MiniLM-L6-v2`, and selected per turn by cosine similarity (`top_k`), while short-term messages stay bounded to recent turns.
+- **Mitigation**: Long-term facts and active goals are stored separately, embedded with `all-MiniLM-L6-v2`, and selected per turn by cosine similarity + confidence (`top_k`), while short-term messages stay bounded to recent turns.
 
 ---
 
@@ -133,7 +136,7 @@ python backfill_embeddings.py
   ```bash
   uvicorn api:app --reload --port 8000
   ```
-  Endpoints: `POST /chat`, `GET /memory/{user_id}`, `DELETE /memory/{user_id}`, `GET /health`, and interactive docs at `http://localhost:8000/docs`.
+  Endpoints: `POST /chat`, `GET /memory/{user_id}`, `POST /memory/{user_id}/facts/{fact_id}/reinforce`, `POST /memory/{user_id}/facts/{fact_id}/decay`, `DELETE /memory/{user_id}/facts/{fact_id}`, `DELETE /memory/{user_id}`, `GET/POST /goals/{user_id}`, `PATCH/DELETE /goals/{user_id}/{goal_id}`, `GET /health`, and interactive docs at `http://localhost:8000/docs`.
 
 - **Streamlit Dashboard**:
   ```bash
@@ -144,8 +147,17 @@ python backfill_embeddings.py
   ```bash
   python main.py --user alice
   ```
+  Commands: `/facts`, `/forget <id>`, `/clear`, `/goals`, `/goal <text>`, `/done <id>`, `/reinforce <id>`, `/decay <id>`, `/search <query>`, `exit`.
 
-### 5. Run with Docker
+### 5. Run with Docker / Docker Compose
+
+Start PostgreSQL + pgvector, the FastAPI service (`:8000`), and the Streamlit dashboard (`:8501`) together:
+
+```bash
+docker compose up --build
+```
+
+Or run the single image directly:
 
 ```bash
 docker build -t ai-memory-layer .
@@ -185,7 +197,7 @@ A Render Blueprint is included in `render.yaml` defining both `ai-memory-layer-a
 ## Honest Limitations
 
 - **No authentication / authorization on `user_id`**: Any caller supplying a `user_id` can read or delete that user's memory; a production multi-tenant deployment needs API keys or JWT verification before trusting `user_id`.
-- **No fact contradiction resolution or decay**: If a user says `"I moved from Delhi to Pune"`, both facts may coexist because `UNIQUE (user_id, normalized_fact)` only catches textual duplicates, not semantic updates or contradictions.
+- **LLM-driven contradiction detection**: Confidence decay relies on the extraction LLM identifying contradicted facts in the current batch (`corrected_fact_ids`); subtle contradictions across much older unretrieved facts may still require manual `/decay` or `/forget` cleanup.
 - **Synchronous extraction option**: Running extraction inline on `POST /chat` with `extract_facts=True` adds a second LLM round-trip to turn latency; high-throughput deployments should set `extract_facts=False` and run `fact_extractor.run_extraction_for_user` in a background worker/cron.
 - **Embedding footprint & language scope**: `all-MiniLM-L6-v2` runs locally on CPU (adding ~250–400 MB RAM + cold-start load time on free-tier hosts) and is tuned primarily for English text.
 - **No automated SQLite migration**: Pre-existing rows in an old local `memory.db` file are not automatically imported into PostgreSQL.

@@ -134,3 +134,22 @@ def test_extraction_empty_facts_list_stores_nothing(store, fake_embeddings, fake
     assert summary["status"] == "success"
     assert summary["facts_written"] == 0
     assert db.get_all_facts("alice") == []
+
+
+def test_system_prompt_injects_active_goals_alongside_facts(store, fake_embeddings):
+    """build_system_prompt_with_facts includes active goals for target user only."""
+    db.save_fact("alice", "is learning SQL", embedding=fake_embeddings("is learning SQL"))
+    db.save_goal(
+        "alice",
+        "Build a SQL analytics pipeline",
+        priority="high",
+        embedding=fake_embeddings("Build a SQL analytics pipeline"),
+    )
+    db.save_goal("bob", "Learn mobile dev", priority="high")
+
+    prompt = chat_engine.build_system_prompt("alice", "Help with my SQL pipeline")
+
+    assert "- is learning SQL" in prompt
+    assert "Active goals:" in prompt
+    assert "- [high] Build a SQL analytics pipeline" in prompt
+    assert "Learn mobile dev" not in prompt

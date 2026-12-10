@@ -251,8 +251,69 @@ def test_postgres_integration_isolation_uniqueness_and_pgvector():
         assert hits[0]["fact"] == "Allergic to peanuts"
         assert hits[0]["similarity"] > 0.99
 
+        alice_fact_id = hits[0]["id"]
+        assert pg_store.reinforce_fact("alice", alice_fact_id, boost=0.0) == pytest.approx(1.0)
+        decayed = pg_store.decay_fact("alice", alice_fact_id, penalty=0.9)
+        assert decayed is not None and decayed["archived"] is True
+
+        gid = pg_store.save_goal("alice", "Ship production API", priority="high", embedding=v1)
+        assert gid is not None
+        assert pg_store.update_goal_status("alice", gid, "completed") is True
+
         bob_id = pg_store.get_facts_with_ids("bob")[0][0]
         assert pg_store.delete_fact("alice", bob_id) is False
     finally:
         with psycopg.connect(db_url) as teardown_conn:
             teardown_conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+
+
+def test_confidence_reinforce_and_decay_archives_below_threshold(store, fake_embeddings):
+    """reinforce_fact boosts confidence up to 1.0; decay_fact archives low-confidence facts."""
+    store.save_fact(
+        "alice",
+        "Uses PostgreSQL",
+        confidence=0.5,
+        embedding=fake_embeddings("Uses PostgreSQL"),
+    )
+    fid = store.get_facts_with_ids("alice")[0][0]
+
+    new_conf = store.reinforce_fact("alice", fid, boost=0.3)
+    assert new_conf == pytest.approx(0.8)
+    assert store.get_facts_detailed("alice")[0]["reinforcement_count"] == 2
+
+    d1 = store.decay_fact("alice", fid, penalty=0.4)
+    assert d1 == {"id": fid, "confidence": pytest.approx(0.4), "archived": False}
+    assert store.get_all_facts("alice") == ["Uses PostgreSQL"]
+
+    d2 = store.decay_fact("alice", fid, penalty=0.3)
+    assert d2["archived"] is True
+    assert store.get_all_facts("alice") == []
+    assert store.search_relevant_facts("alice", fake_embeddings("PostgreSQL")) == []
+
+
+def test_goal_tracking_lifecycle_and_user_isolation(store, fake_embeddings):
+    """Goals support per-user creation, deduplication, priority sorting, and completion."""
+    g1 = store.save_goal(
+        "alice",
+        "Deploy app to Render",
+        priority="high",
+        embedding=fake_embeddings("Deploy app to Render"),
+    )
+    g_dup = store.save_goal("alice", "  deploy   app to render ")
+    g2 = store.save_goal(
+        "alice",
+        "Read pgvector docs",
+        priority="low",
+        embedding=fake_embeddings("Read pgvector docs"),
+    )
+    g_bob = store.save_goal("bob", "Learn Rust", priority="high")
+
+    assert g1 is not None and g_dup is None and g2 is not None and g_bob is not None
+    active = store.get_active_goals("alice")
+    assert [g["goal"] for g in active] == ["Deploy app to Render", "Read pgvector docs"]
+
+    assert store.update_goal_status("alice", g_bob, "completed") is False
+    assert store.update_goal_status("alice", g1, "completed") is True
+    assert [g["goal"] for g in store.get_active_goals("alice")] == ["Read pgvector docs"]
+    assert store.delete_goal("alice", g2) is True
+    assert store.get_active_goals("alice") == []

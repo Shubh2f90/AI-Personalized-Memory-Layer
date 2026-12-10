@@ -46,6 +46,31 @@ def _format_vector(embedding: list[float] | None) -> str | None:
     return Vector(embedding).to_text()
 
 
+VALID_GOAL_STATUSES = ("active", "completed", "paused")
+VALID_GOAL_PRIORITIES = ("low", "medium", "high")
+
+
+def _clamp_confidence(value: float) -> float:
+    """Clamp confidence score into [0.0, 1.0]."""
+    return max(0.0, min(1.0, float(value)))
+
+
+def _normalize_priority(priority: str | None) -> str:
+    """Normalize goal priority into ('low', 'medium', 'high')."""
+    if not priority:
+        return "medium"
+    clean = priority.strip().lower()
+    return clean if clean in VALID_GOAL_PRIORITIES else "medium"
+
+
+def _validate_goal_status(status: str) -> str:
+    """Validate a goal status against VALID_GOAL_STATUSES."""
+    clean = (status or "").strip().lower()
+    if clean not in VALID_GOAL_STATUSES:
+        raise ValueError(f"status must be one of {VALID_GOAL_STATUSES}.")
+    return clean
+
+
 class MemoryStore:
     """PostgreSQL-backed store for per-user messages and durable facts."""
 
@@ -91,19 +116,45 @@ class MemoryStore:
                 normalized_fact TEXT NOT NULL,
                 source_message_id BIGINT REFERENCES messages(id) ON DELETE SET NULL,
                 confidence DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+                reinforcement_count INTEGER NOT NULL DEFAULT 1,
+                is_active BOOLEAN NOT NULL DEFAULT TRUE,
                 embedding vector({EMBEDDING_DIM}),
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                last_reinforced_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 CONSTRAINT uq_facts_user_normalized UNIQUE (user_id, normalized_fact)
             )
             """,
             f"ALTER TABLE facts ADD COLUMN IF NOT EXISTS embedding vector({EMBEDDING_DIM})",
+            "ALTER TABLE facts ADD COLUMN IF NOT EXISTS reinforcement_count INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE facts ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE",
+            "ALTER TABLE facts ADD COLUMN IF NOT EXISTS last_reinforced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+            f"""
+            CREATE TABLE IF NOT EXISTS goals (
+                id BIGSERIAL PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                goal TEXT NOT NULL,
+                normalized_goal TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                priority TEXT NOT NULL DEFAULT 'medium',
+                confidence DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+                source_message_id BIGINT REFERENCES messages(id) ON DELETE SET NULL,
+                embedding vector({EMBEDDING_DIM}),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                completed_at TIMESTAMPTZ,
+                CONSTRAINT uq_goals_user_normalized UNIQUE (user_id, normalized_goal)
+            )
+            """,
             "CREATE INDEX IF NOT EXISTS idx_messages_user_id ON messages (user_id)",
             "CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages (created_at)",
             "CREATE INDEX IF NOT EXISTS idx_messages_user_created_at ON messages (user_id, created_at)",
             "CREATE INDEX IF NOT EXISTS idx_facts_user_id ON facts (user_id)",
             "CREATE INDEX IF NOT EXISTS idx_facts_created_at ON facts (created_at)",
             "CREATE INDEX IF NOT EXISTS idx_facts_user_created_at ON facts (user_id, created_at)",
+            "CREATE INDEX IF NOT EXISTS idx_facts_user_active ON facts (user_id, is_active)",
             "CREATE INDEX IF NOT EXISTS idx_facts_embedding_hnsw ON facts USING hnsw (embedding vector_cosine_ops)",
+            "CREATE INDEX IF NOT EXISTS idx_goals_user_status ON goals (user_id, status)",
+            "CREATE INDEX IF NOT EXISTS idx_goals_embedding_hnsw ON goals USING hnsw (embedding vector_cosine_ops)",
             """
             CREATE TABLE IF NOT EXISTS extraction_watermarks (
                 user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -224,7 +275,7 @@ class MemoryStore:
         query_embedding: list[float],
         top_k: int = 5,
     ) -> list[dict[str, object]]:
-        """Return the top-k facts for user_id ranked by cosine similarity."""
+        """Return the top-k active facts for user_id ranked by cosine similarity & confidence."""
         uid = _validate_user_id(user_id)
         if top_k <= 0:
             return []
@@ -236,23 +287,26 @@ class MemoryStore:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT id, fact, 1 - (embedding <=> %s::vector) AS similarity
+                    SELECT id, fact, confidence, 1 - (embedding <=> %s::vector) AS similarity
                     FROM facts
-                    WHERE user_id = %s AND embedding IS NOT NULL
-                    ORDER BY embedding <=> %s::vector ASC, id ASC
+                    WHERE user_id = %s AND embedding IS NOT NULL AND is_active = TRUE
+                    ORDER BY (embedding <=> %s::vector) / GREATEST(confidence, 0.2) ASC, id ASC
                     LIMIT %s
                     """,
                     (vec_str, uid, vec_str, top_k),
                 )
                 rows = cur.fetchall()
-        return [
-            {
+        results: list[dict[str, object]] = []
+        for r in rows:
+            item: dict[str, object] = {
                 "id": int(r["id"]),
                 "fact": r["fact"],
                 "similarity": float(r["similarity"]),
             }
-            for r in rows
-        ]
+            if "confidence" in r:
+                item["confidence"] = float(r["confidence"])
+            results.append(item)
+        return results
 
     def get_facts_missing_embeddings(
         self, user_id: str | None = None
@@ -266,7 +320,7 @@ class MemoryStore:
                         """
                         SELECT id, user_id, fact
                         FROM facts
-                        WHERE user_id = %s AND embedding IS NULL
+                        WHERE user_id = %s AND embedding IS NULL AND is_active = TRUE
                         ORDER BY id ASC
                         """,
                         (uid,),
@@ -276,7 +330,7 @@ class MemoryStore:
                         """
                         SELECT id, user_id, fact
                         FROM facts
-                        WHERE embedding IS NULL
+                        WHERE embedding IS NULL AND is_active = TRUE
                         ORDER BY id ASC
                         """
                     )
@@ -307,28 +361,84 @@ class MemoryStore:
                 return cur.rowcount == 1
 
     def get_all_facts(self, user_id: str) -> list[str]:
-        """Fetch all stored facts for a user, oldest first."""
+        """Fetch all active stored facts for a user, oldest first."""
         uid = _validate_user_id(user_id)
         with self.get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT fact FROM facts WHERE user_id = %s ORDER BY id ASC",
+                    "SELECT fact FROM facts WHERE user_id = %s AND is_active = TRUE ORDER BY id ASC",
                     (uid,),
                 )
                 rows = cur.fetchall()
         return [r["fact"] for r in rows]
 
     def get_facts_with_ids(self, user_id: str) -> list[tuple[int, str]]:
-        """Fetch (id, fact) tuples for a user so callers can display and delete them."""
+        """Fetch (id, fact) tuples for active facts of user_id."""
         uid = _validate_user_id(user_id)
         with self.get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT id, fact FROM facts WHERE user_id = %s ORDER BY id ASC",
+                    "SELECT id, fact FROM facts WHERE user_id = %s AND is_active = TRUE ORDER BY id ASC",
                     (uid,),
                 )
                 rows = cur.fetchall()
         return [(int(r["id"]), r["fact"]) for r in rows]
+
+    def reinforce_fact(self, user_id: str, fact_id: int, boost: float = 0.1) -> float | None:
+        """Increase confidence and reinforcement_count for a fact owned by user_id."""
+        uid = _validate_user_id(user_id)
+        delta = max(0.0, float(boost))
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE facts
+                    SET confidence = LEAST(1.0, confidence + %s),
+                        reinforcement_count = reinforcement_count + 1,
+                        is_active = TRUE,
+                        last_reinforced_at = NOW()
+                    WHERE id = %s AND user_id = %s
+                    RETURNING confidence
+                    """,
+                    (delta, fact_id, uid),
+                )
+                row = cur.fetchone()
+        return float(row["confidence"]) if row else None
+
+    def decay_fact(
+        self,
+        user_id: str,
+        fact_id: int,
+        penalty: float = 0.3,
+        archive_threshold: float = 0.15,
+    ) -> dict[str, object] | None:
+        """Decrease confidence for a fact and archive (is_active=FALSE) if below threshold."""
+        uid = _validate_user_id(user_id)
+        delta = max(0.0, float(penalty))
+        threshold = _clamp_confidence(archive_threshold)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE facts
+                    SET confidence = GREATEST(0.0, confidence - %s),
+                        is_active = CASE
+                            WHEN GREATEST(0.0, confidence - %s) < %s THEN FALSE
+                            ELSE is_active
+                        END
+                    WHERE id = %s AND user_id = %s
+                    RETURNING id, confidence, is_active
+                    """,
+                    (delta, delta, threshold, fact_id, uid),
+                )
+                row = cur.fetchone()
+        if not row:
+            return None
+        return {
+            "id": int(row["id"]),
+            "confidence": float(row["confidence"]),
+            "archived": not bool(row["is_active"]),
+        }
 
     def delete_fact(self, user_id: str, fact_id: int) -> bool:
         """Delete one fact belonging to user_id. Returns True if a row was removed."""
@@ -514,23 +624,199 @@ class MemoryStore:
                 rows = cur.fetchall()
         return [dict(r) for r in reversed(rows)]
 
-    def get_facts_detailed(self, user_id: str) -> list[dict[str, object]]:
-        """Fetch facts with metadata (source_message_id, confidence, embedding status)."""
+    def get_facts_detailed(
+        self, user_id: str, include_inactive: bool = False
+    ) -> list[dict[str, object]]:
+        """Fetch facts with metadata (source_message_id, confidence, reinforcement, embedding status)."""
         uid = _validate_user_id(user_id)
+        active_clause = "" if include_inactive else "AND is_active = TRUE"
         with self.get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     SELECT id, user_id, fact, source_message_id, confidence,
-                           (embedding IS NOT NULL) AS has_embedding, created_at
+                           reinforcement_count, is_active,
+                           (embedding IS NOT NULL) AS has_embedding,
+                           created_at, last_reinforced_at
                     FROM facts
-                    WHERE user_id = %s
+                    WHERE user_id = %s {active_clause}
                     ORDER BY id ASC
                     """,
                     (uid,),
                 )
                 rows = cur.fetchall()
         return [dict(r) for r in rows]
+
+    # --- Goal-Tracking Layer -------------------------------------------------
+
+    def save_goal(
+        self,
+        user_id: str,
+        goal: str,
+        priority: str = "medium",
+        confidence: float = 1.0,
+        source_message_id: int | None = None,
+        embedding: list[float] | None = None,
+    ) -> int | None:
+        """Save an active goal for user_id, ignoring blank or duplicate normalized goals."""
+        uid = _validate_user_id(user_id)
+        clean_goal = goal.strip()
+        if not clean_goal:
+            return None
+        norm = normalize_fact(clean_goal)
+        prio = _normalize_priority(priority)
+        conf = _clamp_confidence(confidence)
+        vec_str = _format_vector(embedding)
+
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                self._ensure_user_row(cur, uid)
+                cur.execute(
+                    """
+                    INSERT INTO goals (
+                        user_id, goal, normalized_goal, status, priority,
+                        confidence, source_message_id, embedding
+                    )
+                    VALUES (%s, %s, %s, 'active', %s, %s, %s, %s::vector)
+                    ON CONFLICT (user_id, normalized_goal) DO NOTHING
+                    RETURNING id
+                    """,
+                    (uid, clean_goal, norm, prio, conf, source_message_id, vec_str),
+                )
+                row = cur.fetchone()
+        return int(row["id"]) if row else None
+
+    def get_goals(
+        self, user_id: str, status: str | None = None
+    ) -> list[dict[str, object]]:
+        """Fetch goals for user_id, optionally filtered by status ('active', 'completed', 'paused')."""
+        uid = _validate_user_id(user_id)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                if status is not None:
+                    valid_status = _validate_goal_status(status)
+                    cur.execute(
+                        """
+                        SELECT id, user_id, goal, status, priority, confidence,
+                               (embedding IS NOT NULL) AS has_embedding,
+                               created_at, updated_at, completed_at
+                        FROM goals
+                        WHERE user_id = %s AND status = %s
+                        ORDER BY
+                            CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,
+                            id ASC
+                        """,
+                        (uid, valid_status),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT id, user_id, goal, status, priority, confidence,
+                               (embedding IS NOT NULL) AS has_embedding,
+                               created_at, updated_at, completed_at
+                        FROM goals
+                        WHERE user_id = %s
+                        ORDER BY
+                            CASE status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END,
+                            CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,
+                            id ASC
+                        """,
+                        (uid,),
+                    )
+                rows = cur.fetchall()
+        return [dict(r) for r in rows]
+
+    def get_active_goals(self, user_id: str) -> list[dict[str, object]]:
+        """Return only active goals for user_id."""
+        return self.get_goals(user_id, status="active")
+
+    def search_relevant_goals(
+        self,
+        user_id: str,
+        query_embedding: list[float],
+        top_k: int = 5,
+    ) -> list[dict[str, object]]:
+        """Return top-k active goals for user_id ranked by semantic similarity & priority."""
+        uid = _validate_user_id(user_id)
+        if top_k <= 0:
+            return []
+        vec_str = _format_vector(query_embedding)
+        if vec_str is None:
+            raise ValueError("query_embedding must not be None.")
+
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        id,
+                        goal,
+                        priority,
+                        status,
+                        CASE
+                            WHEN embedding IS NULL THEN 0.5
+                            ELSE 1 - (embedding <=> %s::vector)
+                        END AS similarity
+                    FROM goals
+                    WHERE user_id = %s AND status = 'active'
+                    ORDER BY
+                        (
+                            0.7 * CASE WHEN embedding IS NULL THEN 0.5 ELSE 1 - (embedding <=> %s::vector) END
+                            + CASE priority WHEN 'high' THEN 0.2 WHEN 'medium' THEN 0.1 ELSE 0.0 END
+                        ) DESC,
+                        id ASC
+                    LIMIT %s
+                    """,
+                    (vec_str, uid, vec_str, top_k),
+                )
+                rows = cur.fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "goal": r["goal"],
+                "priority": r["priority"],
+                "status": r["status"],
+                "similarity": float(r["similarity"]),
+            }
+            for r in rows
+        ]
+
+    def update_goal_status(self, user_id: str, goal_id: int, status: str) -> bool:
+        """Update goal status ('active', 'completed', 'paused') for user_id."""
+        uid = _validate_user_id(user_id)
+        valid_status = _validate_goal_status(status)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE goals
+                    SET status = %s,
+                        updated_at = NOW(),
+                        completed_at = CASE WHEN %s = 'completed' THEN NOW() ELSE NULL END
+                    WHERE id = %s AND user_id = %s
+                    """,
+                    (valid_status, valid_status, goal_id, uid),
+                )
+                return cur.rowcount == 1
+
+    def delete_goal(self, user_id: str, goal_id: int) -> bool:
+        """Delete one goal belonging to user_id."""
+        uid = _validate_user_id(user_id)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM goals WHERE id = %s AND user_id = %s",
+                    (goal_id, uid),
+                )
+                return cur.rowcount == 1
+
+    def clear_goals(self, user_id: str) -> int:
+        """Delete all goals belonging to user_id."""
+        uid = _validate_user_id(user_id)
+        with self.get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM goals WHERE user_id = %s", (uid,))
+                return cur.rowcount
 
     def ping(self) -> bool:
         """Run a lightweight SELECT 1 check to verify PostgreSQL connectivity."""
@@ -681,9 +967,81 @@ def get_messages_for_user(
     return _store.get_messages_for_user(user_id, limit=limit)
 
 
-def get_facts_detailed(user_id: str) -> list[dict[str, object]]:
+def get_facts_detailed(
+    user_id: str, include_inactive: bool = False
+) -> list[dict[str, object]]:
     """Forward to MemoryStore.get_facts_detailed."""
-    return _store.get_facts_detailed(user_id)
+    return _store.get_facts_detailed(user_id, include_inactive=include_inactive)
+
+
+def reinforce_fact(user_id: str, fact_id: int, boost: float = 0.1) -> float | None:
+    """Forward to MemoryStore.reinforce_fact."""
+    return _store.reinforce_fact(user_id, fact_id, boost=boost)
+
+
+def decay_fact(
+    user_id: str,
+    fact_id: int,
+    penalty: float = 0.3,
+    archive_threshold: float = 0.15,
+) -> dict[str, object] | None:
+    """Forward to MemoryStore.decay_fact."""
+    return _store.decay_fact(
+        user_id, fact_id, penalty=penalty, archive_threshold=archive_threshold
+    )
+
+
+def save_goal(
+    user_id: str,
+    goal: str,
+    priority: str = "medium",
+    confidence: float = 1.0,
+    source_message_id: int | None = None,
+    embedding: list[float] | None = None,
+) -> int | None:
+    """Forward to MemoryStore.save_goal."""
+    return _store.save_goal(
+        user_id,
+        goal,
+        priority=priority,
+        confidence=confidence,
+        source_message_id=source_message_id,
+        embedding=embedding,
+    )
+
+
+def get_goals(user_id: str, status: str | None = None) -> list[dict[str, object]]:
+    """Forward to MemoryStore.get_goals."""
+    return _store.get_goals(user_id, status=status)
+
+
+def get_active_goals(user_id: str) -> list[dict[str, object]]:
+    """Forward to MemoryStore.get_active_goals."""
+    return _store.get_active_goals(user_id)
+
+
+def search_relevant_goals(
+    user_id: str,
+    query_embedding: list[float],
+    top_k: int = 5,
+) -> list[dict[str, object]]:
+    """Forward to MemoryStore.search_relevant_goals."""
+    return _store.search_relevant_goals(user_id, query_embedding, top_k=top_k)
+
+
+def update_goal_status(user_id: str, goal_id: int, status: str) -> bool:
+    """Forward to MemoryStore.update_goal_status."""
+    return _store.update_goal_status(user_id, goal_id, status)
+
+
+def delete_goal(user_id: str, goal_id: int) -> bool:
+    """Forward to MemoryStore.delete_goal."""
+    return _store.delete_goal(user_id, goal_id)
+
+
+def clear_goals(user_id: str) -> int:
+    """Forward to MemoryStore.clear_goals."""
+    return _store.clear_goals(user_id)
 
 
 def ping() -> bool:
